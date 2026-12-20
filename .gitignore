@@ -1,0 +1,20 @@
+# Secrets (contains ESPN espn_s2 / swid cookies)
+config.json
+
+# Python / macOS
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+
+# Generated reports, logs, and local caches
+output/
+.live/
+.snapshots/
+.app.log
+.app_port
+.ages.json
+.availability_check.json
+.gain_calibration.json
+.history_gamelogs_*.json
+.team_streaming.json

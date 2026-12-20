@@ -1,0 +1,25 @@
+{
+  "league_id": 1033617161,
+  "season": 2027,
+  "team_id": 6,
+  "espn_s2": "PASTE_YOUR_espn_s2_COOKIE_HERE",
+  "swid": "{PASTE-YOUR-SWID-COOKIE-HERE}",
+
+  "replacement_level": 30.0,
+  "lineup_slots": 10,
+  "simulations": 10000,
+  "streamer_simulations": 4000,
+  "recency_half_life_games": 8,
+  "prior_weight_games": 5,
+  "free_agent_pool": 120,
+
+  "keep": ["Victor Wembanyama", "Cooper Flagg", "Donovan Mitchell", "Pascal Siakam", "VJ Edgecombe"],
+
+  "overrides": {
+    "Jaylen Brown": {"back": "12/14", "p": 0.85, "until": "12/31"},
+    "RJ Barrett": {"p": 0.75, "until": "12/27"},
+    "Cameron Boozer": {"back": "12/21", "p": 0.85, "until": "1/15"}
+  },
+
+  "output_dir": "output"
+}

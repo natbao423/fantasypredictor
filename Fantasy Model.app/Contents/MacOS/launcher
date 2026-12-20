@@ -1,0 +1,29 @@
+#!/bin/bash
+# Starts the Fantasy Model web app (or reuses the one already running) and opens it in your browser.
+DIR="$(cd "$(dirname "$0")/../../.." && pwd)"
+cd "$DIR" || exit 1
+if [ ! -x .venv/bin/python ]; then
+  if [ -f install.command ]; then open install.command; exit 0; fi
+  osascript -e 'tell application "System Events" to display alert "Fantasy Model" message "Could not find the fantasy folder. Run the unblock command from the README, then try again."' >/dev/null 2>&1
+  exit 1
+fi
+[ -f .app.log ] && [ "$(wc -c < .app.log)" -gt 1000000 ] && : > .app.log
+# Double-clicked apps can start in Intel mode (Rosetta), but the installed packages are Apple Silicon.
+# Starting bash in arm64 mode makes Python start in arm64 mode too.
+if [ "$(sysctl -n hw.optional.arm64 2>/dev/null)" = "1" ]; then
+  nohup /usr/bin/arch -arm64 /bin/bash -c 'exec ./.venv/bin/python app.py --open' >> .app.log 2>&1 &
+else
+  nohup ./.venv/bin/python app.py --open >> .app.log 2>&1 &
+fi
+PID=$!
+disown
+# If it crashes on start, show the log instead of failing silently.
+for i in 1 2 3 4 5 6 7 8; do
+  sleep 1
+  if ! kill -0 "$PID" 2>/dev/null; then
+    [ -f .app_port ] && exit 0
+    open -e .app.log
+    exit 1
+  fi
+done
+exit 0
