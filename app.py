@@ -211,6 +211,92 @@ def known_player_names():
     return sorted(names)
 
 
+def player_switcher_bar(doc):
+    """Build an inline dropdown player-switcher bar for player profile pages."""
+    cur = ""
+    groups = []
+    m_json = re.search(r"<script[^>]+id=['\"]fm-player-roster['\"][^>]*>(.*?)</script>", doc, re.S)
+    if m_json:
+        try:
+            payload = json.loads(m_json.group(1).replace("<\\/", "</"))
+            cur = payload.get("current") or ""
+            groups = payload.get("groups") or []
+        except ValueError:
+            groups = []
+    if not cur:
+        m_h1 = re.search(r"<h1[^>]*data-player=['\"]([^'\"]+)['\"]", doc) or re.search(r"<h1[^>]*>([^<]+)</h1>", doc)
+        if m_h1:
+            cur = html.unescape(m_h1.group(1)).strip()
+    if not groups:
+        cfg = dict(fm.DEFAULT_CONFIG, **read_cfg())
+        my = cfg["team_id"]
+        rosters = league_rosters() or {}
+        mine_rows = rosters.get(my, [])
+        mine_set = {r[0] for r in mine_rows if r and r[0]}
+        other_names = sorted({r[0] for tid, rows in rosters.items() if tid != my for r in rows if r and r[0]} - mine_set)
+        other_set = set(other_names)
+        fa_names = [n for n in known_player_names() if n not in mine_set and n not in other_set]
+        if mine_rows:
+            groups.append({"label": "Your team", "items": [{"name": r[0], "label": r[0]} for r in mine_rows if r and r[0]]})
+        if other_names:
+            groups.append({"label": "Other rostered players", "items": [{"name": n, "label": n} for n in other_names]})
+        if fa_names:
+            groups.append({"label": "All other players", "items": [{"name": n, "label": n} for n in fa_names]})
+    if not groups:
+        return ""
+    opts = []
+    found_cur = False
+    for g in groups:
+        items = g.get("items") or []
+        if not items:
+            continue
+        inner = []
+        for it in items:
+            nm = it["name"]
+            sel = " selected" if nm == cur else ""
+            if sel:
+                found_cur = True
+            inner.append(f"<option value='{E(nm)}'{sel}>{E(it.get('label') or nm)}</option>")
+        opts.append(f"<optgroup label='{E(g['label'])}'>{''.join(inner)}</optgroup>")
+    if cur and not found_cur:
+        opts.insert(0, f"<option value='{E(cur)}' selected>{E(cur)}</option>")
+    return (
+        "<style>"
+        ".pswitch{display:flex;flex-wrap:wrap;gap:8px;align-items:center;background:#f5f6f8;"
+        "border:1px solid #e5e7eb;border-radius:10px;padding:10px 14px;margin:0 0 18px;font-size:13px}"
+        ".pswitch label{font-weight:600;color:#1d1d1f;margin:0}"
+        ".pswitch input{padding:6px 9px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;width:165px;background:#fff}"
+        ".pswitch select{padding:6px 9px;border:1px solid #d1d5db;border-radius:6px;font-size:13px;min-width:260px;max-width:420px;background:#fff}"
+        ".pswitch button{background:#1d1d1f;color:#fff;border:0;border-radius:6px;padding:6px 13px;font-size:13px;cursor:pointer}"
+        "</style>"
+        f"<form class='pswitch' method='post' action='/run'>"
+        f"<input type='hidden' name='token' value='{TOKEN}'>"
+        "<input type='hidden' name='action' value='player'>"
+        "<label for='fm-player-select'>Switch player:</label>"
+        "<input id='fm-player-filter' type='text' placeholder='Filter list...' autocomplete='off'>"
+        f"<select id='fm-player-select' name='name' onchange='if(this.value)this.form.submit()'>{''.join(opts)}</select>"
+        "<button type='submit'>View</button>"
+        "</form>"
+        "<script>(function(){"
+        "var inp=document.getElementById('fm-player-filter'),sel=document.getElementById('fm-player-select');"
+        "if(!inp||!sel)return;"
+        "var all=Array.from(sel.children).map(function(n){return n.cloneNode(true);});"
+        "inp.addEventListener('input',function(){"
+        "var q=inp.value.trim().toLowerCase(),cur=sel.value;sel.innerHTML='';"
+        "all.forEach(function(node){"
+        "if(node.tagName==='OPTGROUP'){"
+        "var g=document.createElement('optgroup');g.label=node.label;"
+        "Array.from(node.children).forEach(function(o){"
+        "if(!q||o.textContent.toLowerCase().indexOf(q)>=0){var c=o.cloneNode(true);if(c.value===cur)c.selected=true;g.appendChild(c);}});"
+        "if(g.children.length)sel.appendChild(g);"
+        "}else if(!q||node.textContent.toLowerCase().indexOf(q)>=0){"
+        "var c=node.cloneNode(true);if(c.value===cur)c.selected=true;sel.appendChild(c);}});"
+        "});"
+        "inp.addEventListener('keydown',function(e){if(e.key==='Enter'){e.preventDefault();if(sel.value)sel.form.submit();}});"
+        "})();</script>"
+    )
+
+
 def tradefinder_page(team, msg=""):
     teams = league_teams()
     my = dict(fm.DEFAULT_CONFIG, **read_cfg())["team_id"]
@@ -566,7 +652,10 @@ class Handler(BaseHTTPRequestHandler):
     def serve_report(self, path):
         with open(path, encoding="utf-8") as f:
             doc = f.read()
-        doc = doc.replace("<body>", f"<body>{HEARTBEAT}<style>{NAV_CSS}</style>{NAV}", 1)
+        bar = ""
+        if os.path.basename(path).startswith("player_") or "fm-player-roster" in doc or "data-player=" in doc:
+            bar = player_switcher_bar(doc)
+        doc = doc.replace("<body>", f"<body>{HEARTBEAT}<style>{NAV_CSS}</style>{NAV}{bar}", 1)
         self.send(doc)
 
     # ---- GET

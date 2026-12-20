@@ -1773,15 +1773,20 @@ class Model:
         self._weeks = cal
         return cal
 
-    def playoff_sps(self):
-        """Days of the fantasy playoffs (weeks after the regular season, from the league settings)."""
+    def playoff_rounds(self):
+        """List of (round_num, set_of_sps) for each playoff matchup period after the regular season."""
         try:
             ss = self.L["settings"]["scheduleSettings"]
             reg = int(ss["matchupPeriodCount"])
-            weeks = sorted(int(x) for k, v in ss["matchupPeriods"].items() if int(k) > reg for x in v)
+            mids = sorted(int(k) for k in ss["matchupPeriods"] if int(k) > reg)
         except (KeyError, TypeError, ValueError):
-            return set()
-        return {sp for wk in weeks for sp in self.week_sps(wk)}
+            return []
+        return [(i + 1, {sp for wk in ss["matchupPeriods"][str(m)] for sp in self.week_sps(int(wk))})
+                for i, m in enumerate(mids)]
+
+    def playoff_sps(self):
+        """Days of the fantasy playoffs (weeks after the regular season, from the league settings)."""
+        return {sp for _, sps in self.playoff_rounds() for sp in sps}
 
     def week_sps(self, w):
         weeks = self.week_table()
@@ -2275,8 +2280,21 @@ class Model:
         return base * max(0.0, rem - self.expected_missed_now(pid)) / rem
 
     def ros(self, pid):
-        """Rest-of-season value per game above replacement."""
-        return (self.P[pid]["mean"] - self.repl) * self.avail(pid)
+        """Rest-of-season value per game above replacement (day-by-day teammate-adjusted in live mode)."""
+        if getattr(self, "backtest_mode", False):
+            return (self.P[pid]["mean"] - self.repl) * self.avail(pid)
+        return self.player_ros_profile(pid)["ros_per_game"]
+
+    def perceived_ros_excess(self, ids):
+        """Perceived regular-season excess above replacement using raw season averages (how league managers
+        eyeball trade fairness for veto checks)."""
+        tot = 0.0
+        for i in ids:
+            p_ = self.P[i]
+            sa = p_["season_avg"] if (p_.get("season_avg") is not None and p_["n"] > 0) else p_["mean"]
+            pr = self.player_ros_profile(i)
+            tot += max(0.0, sa - self.repl) * pr["games_left"] * pr["plays_pct"]
+        return tot
 
     def player_ros_profile(self, pid, playoff_weight=1.5):
         """Day-by-day rest-of-season trade valuation for `pid`: integrates p_play(p, sp) and teammate-adjusted
@@ -2294,6 +2312,8 @@ class Model:
         rem = sorted(s for s in self.games.get(p["team"], ()) if self.cur_sp <= s <= self.final_sp)
         near_cut = self.cur_sp + 21
         val = 0.0
+        reg_val = 0.0
+        signed_reg = 0.0
         near_val = 0.0
         po_val = 0.0
         exp_g = 0.0
@@ -2304,11 +2324,14 @@ class Model:
         for sp in rem:
             pp = self.p_play(p, sp, raw=True)
             dm = self.day_mean(p, sp, ros=True)
-            vor = max(0.0, dm - self.repl)
+            signed_vor = dm - self.repl
+            vor = max(0.0, signed_vor)
             is_po = sp in po
             wt = playoff_weight if is_po else 1.0
             v = pp * vor * wt
             val += v
+            reg_val += pp * vor
+            signed_reg += pp * signed_vor
             exp_g += pp
             exp_wg += pp * wt
             w_sum += wt
@@ -2323,10 +2346,13 @@ class Model:
                 po_exp += pp
         base_ros = p.get("mean_ros", p["mean"])
         n_rem = len(rem)
+        ros_pg = (signed_reg / n_rem) if n_rem else ((base_ros - self.repl) * self.avail(pid))
         traded_g = (sum(1 for s in p["played"] if s >= p["team_since"])
                     if p.get("team_since", 0) > 0 else None)
         out = {
             "value": val,
+            "reg_value": reg_val,
+            "ros_per_game": ros_pg,
             "near_val": near_val,
             "po_val": po_val,
             "proj_now": p["mean"],
@@ -3548,14 +3574,7 @@ class Model:
                     f"correlated blowout/rest risk and shared usage.")
 
         # League veto / perceived fairness check (season-avg excess above replacement)
-        def perceived(ids):
-            tot = 0.0
-            for i in ids:
-                p_ = self.P[i]
-                sa = p_["season_avg"] if (p_.get("season_avg") is not None and p_["n"] > 0) else p_["mean"]
-                tot += max(0.0, sa - self.repl) * self.rem_games(i) * self.avail(i)
-            return tot
-        perc_give, perc_get = perceived(G), perceived(R)
+        perc_give, perc_get = self.perceived_ros_excess(G), self.perceived_ros_excess(R)
         if len(G) > len(R):
             veto_ok = perc_give >= perc_get
             veto_check = (f"Likely passes 2-for-1 fairness (perceived season excess: give {perc_give:.0f} vs get {perc_get:.0f})"
@@ -3616,14 +3635,17 @@ class Model:
         for p in self.P.values():
             g7 = [s for s in next7 if s in self.games.get(p["team"], ())]
             sa = p["season_avg"] if (p["season_avg"] is not None and p["n"] > 0) else None
-            ros = self.ros(p["id"])
-            av = self.avail(p["id"])
+            pr = self.player_ros_profile(p["id"])
+            ros = pr["ros_per_game"]
+            av = pr["plays_pct"]
             s_vor = (sa - self.repl) * av if sa is not None else None
             s_bar, hvs, _ = sav[p["id"]]
             rows.append({
                 "player": p["name"], "nba_team": p["abbr"],
                 "fantasy_team": self.teams[p["owner"]]["name"] if p["owner"] else ("Waivers" if p["waivers"] else "Free agent"),
                 "status": self.display_status(p), "projection": round(p["mean"], 1),
+                "ros_projection": round(pr["proj_ros"], 1),
+                "playoff_projection": round(pr["proj_playoff"], 1),
                 "season_avg": round(sa, 1) if sa is not None else None,
                 "proj_vs_season": round(p["mean"] - sa, 1) if sa is not None else None,
                 "sd": round(p["sd"], 1),
@@ -5501,17 +5523,18 @@ def player_stats_summary(M, p):
         splits.append(lst_r)
     splits_df = pd.DataFrame(splits)
 
-    # Playoff & remaining games
-    mp_map = (M.L.get("settings") or {}).get("scheduleSettings", {}).get("matchupPeriods") or {}
-    r1_sps = set(sp for w in mp_map.get("20", []) for sp in M.week_sps(w))
-    r2_sps = set(sp for w in mp_map.get("21", []) for sp in M.week_sps(w))
+    # Playoff & remaining games (dynamic playoff rounds matching M.playoff_sps() & trade())
+    pr = M.player_ros_profile(p["id"], playoff_weight=1.5)
+    rounds = M.playoff_rounds()
     t_games = M.games.get(p["team"], ())
-    rem_g = M.rem_games(p["id"])
-    g_r1 = sum(1 for sp in r1_sps if sp in t_games)
-    g_r2 = sum(1 for sp in r2_sps if sp in t_games)
-    ros_pg = M.ros(p["id"])
-    reg_excess = max(0.0, ros_pg) * rem_g
-    po_excess = max(0.0, ros_pg) * (rem_g + 0.5 * (g_r1 + g_r2))
+    rem_g = pr["games_left"]
+    r_counts = [sum(1 for sp in sps if sp in t_games) for _, sps in rounds]
+    g_r1 = r_counts[0] if len(r_counts) >= 1 else 0
+    g_r2 = r_counts[1] if len(r_counts) >= 2 else 0
+    ros_pg = pr["ros_per_game"]
+    reg_excess = pr["reg_value"]
+    po_excess = pr["value"]
+    plays_pct = pr["plays_pct"]
 
     # Next 14 days schedule
     sched_rows = []
@@ -5590,9 +5613,10 @@ def player_stats_summary(M, p):
          "detail": M.label(nxt_sp) if nxt_sp is not None else ""},
         {"component": "Rest-of-season value",
          "value": f"{ros_pg:+.2f}/g above {M.repl:.1f} repl",
-         "detail": f"{rem_g} games left (Playoffs: {g_r1}g R1 + {g_r2}g R2) · Reg excess {reg_excess:.0f} · Playoff-wt {po_excess:.0f}"},
+         "detail": f"{rem_g} games left (Playoffs: {g_r1}g R1 + {g_r2}g R2) · Reg excess {reg_excess:.0f} · Playoff-wt {po_excess:.0f} · "
+                   f"ROS base {pr['proj_ros']:.1f} (next 3w {pr['proj_near']:.1f} -> playoffs {pr['proj_playoff']:.1f})"},
         {"component": "Availability",
-         "value": f"{M.avail(p['id']) * 100:.1f}% expected",
+         "value": f"{plays_pct * 100:.1f}% expected",
          "detail": f"Status: {M.display_status(p)} · Missed rate: {p['miss_rate'] * 100:.1f}%" + (f" · Current miss streak: {p['out_streak']}" if p.get("out_streak") else "")},
     ]
     breakdown_df = pd.DataFrame(bd_rows)
@@ -5600,13 +5624,14 @@ def player_stats_summary(M, p):
     return {
         "splits": splits_df, "breakdown": breakdown_df, "schedule": sched_df, "gamelog": gamelog_df,
         "proj_min": proj_min, "last4_min": last4_min, "rem_g": rem_g, "g_r1": g_r1, "g_r2": g_r2,
-        "reg_excess": reg_excess, "po_excess": po_excess,
+        "reg_excess": reg_excess, "po_excess": po_excess, "plays_pct": plays_pct, "ros_profile": pr,
     }
 
 
 def player_html(M, p, path):
     """Comprehensive player profile page: KPIs, stat splits (current + recent + last season + projected),
     projection breakdown, two trend charts, next 14 days schedule, teammate effects, and full game log."""
+    import html
     import matplotlib
     matplotlib.use("Agg")
     _setup_fonts()
@@ -5616,16 +5641,18 @@ def player_html(M, p, path):
     psd_ = p.get("pred_sd", p["sd"])
     played = p["played"]
     last5_avg = float(np.mean([p["logs"][s_]["pts"] for s_ in played[-5:]])) if played else 0.0
+    pr_ros = prof["ros_profile"]
     items = [
         ("Projection", f"{p['mean']:.1f} (±{p.get('mean_se', 0.0):.1f})"),
+        ("ROS / Playoff proj", f"{pr_ros['proj_ros']:.1f} / {pr_ros['proj_playoff']:.1f}"),
         ("Floor / ceiling", f"{max(0, p['mean'] - 1.2816 * psd_):.0f} / {p['mean'] + 1.2816 * psd_:.0f}"),
         ("Season avg", f"{(p['season_avg'] or 0):.1f}"),
         ("Last 5 avg", f"{last5_avg:.1f}" if played else "—"),
         ("Proj min", f"{prof['proj_min']:.1f}"),
-        ("Value / game", f"{M.ros(p['id']):+.2f}"),
+        ("Value / game", f"{pr_ros['ros_per_game']:+.2f}"),
         ("ROS / PO val", f"{prof['reg_excess']:.0f} / {prof['po_excess']:.0f}"),
         ("Playoff games", f"{prof['g_r1']} + {prof['g_r2']}"),
-        ("Avail / Status", f"{M.avail(p['id']) * 100:.0f}% · {M.display_status(p)}"),
+        ("Avail / Status", f"{prof['plays_pct'] * 100:.0f}% · {M.display_status(p)}"),
     ]
     owner = M.teams[p["owner"]]["name"] if p["owner"] else ("Waivers" if p["waivers"] else "Free agent")
     meta = [p["abbr"]]
@@ -5634,7 +5661,30 @@ def player_html(M, p, path):
     if p.get("age"):
         meta.append(f"age {p['age']}")
     meta += [owner, f"{p['n']} games", f"{p['avg_min']:.1f} min/g", f"{p['ppm']:.2f} pts/min"]
-    out = [f"<h1>{p['name']}</h1><p>{' · '.join(meta)}</p>"]
+    my_name = M.teams[M.me]["name"] if M.me in M.teams else "Your team"
+    grp_mine, grp_other, grp_fa = [], [], []
+    for q in M.P.values():
+        entry = {"name": q["name"], "label": f"{q['name']} ({q['abbr']} · {q['mean']:.1f})", "mean": round(q["mean"], 2)}
+        if q.get("owner") == M.me:
+            grp_mine.append(entry)
+        elif q.get("owner"):
+            entry["label"] = f"{q['name']} ({q['abbr']} · {M.teams[q['owner']]['name']} · {q['mean']:.1f})"
+            grp_other.append(entry)
+        else:
+            grp_fa.append(entry)
+    grp_mine.sort(key=lambda x: -x["mean"])
+    grp_other.sort(key=lambda x: x["name"])
+    grp_fa.sort(key=lambda x: -x["mean"])
+    roster_json = json.dumps({
+        "current": p["name"],
+        "groups": [
+            {"label": f"Your team ({my_name})", "items": [{"name": x["name"], "label": x["label"]} for x in grp_mine]},
+            {"label": "Other rostered players", "items": [{"name": x["name"], "label": x["label"]} for x in grp_other]},
+            {"label": "Free agents / Waivers", "items": [{"name": x["name"], "label": x["label"]} for x in grp_fa]},
+        ],
+    }, ensure_ascii=False).replace("</", "<\\/")
+    out = [f"<script type='application/json' id='fm-player-roster'>{roster_json}</script>",
+           f"<h1 data-player='{html.escape(p['name'], quote=True)}'>{html.escape(p['name'])}</h1><p>{' · '.join(meta)}</p>"]
     news_line = getattr(M, "news_info", {}).get(p["id"])
     ov = M.get_override(p["name"])
     if news_line or ov:
@@ -5745,16 +5795,8 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
     cap = sum(int(v) for k, v in cap_from.items() if str(k) != "13") if cap_from else int(M.cfg.get("active_roster_size", 13))
     avg_games = np.mean([M.rem_games(i) for i in M.P if M.P[i]["owner"] in M.teams]) or 1.0
 
-    def games(i):
-        rem = [x for x in M.games.get(M.P[i]["team"], ()) if M.cur_sp <= x <= M.final_sp]
-        return len(rem) + (playoff_weight - 1) * sum(1 for x in rem if x in po)
-
-    vcache = {}
-
-    def val(i):
-        if i not in vcache:
-            vcache[i] = M.player_ros_profile(i, playoff_weight=playoff_weight)["value"]
-        return vcache[i]
+    prof = lambda i: M.player_ros_profile(i, playoff_weight=playoff_weight)
+    val = lambda i: prof(i)["value"]
 
     def tb(tid):
         return (M.L_teams.get(tid, {}).get("tradeBlock") or {}).get("players") or {}
@@ -5763,19 +5805,23 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
         return [e["id"] for e in M.teams[tid]["roster"] if e["id"] in M.P and (ir or e["slot"] != 13)]
 
     def side(tid, out, inc):
-        """Net value for team tid sending `out` and receiving `inc`, with forced drops or open spots."""
-        active = [i for i in roster(tid, ir=False) if i not in out] + list(inc)
-        cap_t = max(cap, len(roster(tid, ir=False)))
+        """Net value for team tid sending `out` and receiving `inc`, using the exact same weighted open-spot
+        scaling and forced-drop rules as Model.trade()."""
+        base_active = roster(tid, ir=False)
+        active = [i for i in base_active if i not in out] + [i for i in inc if i not in base_active]
+        cap_t = max(cap, len(base_active))
         excess = len(active) - cap_t
+        avg_g = float(np.mean([prof(i)["wgames"] for i in list(out) + list(inc)])) if (out or inc) else avg_games
         drops, spot = [], 0.0
         if excess > 0:
             drops = sorted(active, key=val)[:excess]
-        elif excess < 0:
-            spot = M.open_spot_value(active, -excess, avg_games)
+        elif len(out) > len(inc):
+            open_n = len(out) - len(inc) if excess == 0 else -excess
+            spot = M.open_spot_value(active, open_n, avg_g)
         net = sum(val(i) for i in inc) - sum(val(i) for i in out) - sum(val(i) for i in drops) + spot
-        return net, drops, spot
+        return net, drops, spot, avg_g
 
-    star = lambda ids: [i for i in ids if M.P[i]["mean"] > star_pts]
+    star = lambda ids: [i for i in ids if prof(i)["proj_playoff"] > star_pts]
     out_val = sum(val(g) for g in G)
     t_status = tb(T)
     locked = {e["playerId"] for t in M.L_teams.values() for e in (t.get("roster") or {}).get("entries", [])
@@ -5792,8 +5838,8 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                 in_val = sum(val(i) for i in P)
                 if in_val < 0.4 * out_val - 60 or in_val > 2.5 * out_val + 200:
                     continue  # nowhere near fair: skip early
-                nT, dT, sT = side(T, G, P)
-                nU, dU, sU = side(U, P, G)
+                nT, dT, sT, avg_g_t = side(T, G, P)
+                nU, dU, sU, _ = side(U, P, G)
                 tol = max(20.0, tol_pct * max(out_val, in_val))
                 needU, needT, notes = -tol, -tol, []
                 sU_ = star(P)
@@ -5811,10 +5857,16 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                         needU -= likely_discount * val(i)
                         notes.append(f"{M.P[i]['name']}: owner says likely to trade")
                 okU, okT = nU >= needU, nT >= needT
-                # at a glance: per-game points minus replacement for each extra player
-                glance = (sum(M.P[i]["mean"] - (M.repl + 1) for i in P)
-                          - sum(M.P[i]["mean"] - (M.repl + 1) for i in G))
-                risk = 0 if abs(glance) <= 3 else (1 if abs(glance) <= 6 else 2)
+                # Perceived league fairness (matches Model.trade() veto_check using season-avg excess)
+                perc_g = M.perceived_ros_excess(G)
+                perc_p = M.perceived_ros_excess(P)
+                perc_diff_pg = (perc_p - perc_g) / max(1.0, avg_games)
+                if len(G) > len(P):
+                    risk = 0 if perc_g >= perc_p else (1 if perc_p - perc_g <= 80 else 2)
+                elif len(P) > len(G):
+                    risk = 0 if perc_p >= perc_g else (1 if perc_g - perc_p <= 80 else 2)
+                else:
+                    risk = 0 if abs(perc_diff_pg) <= 2.5 else (1 if abs(perc_diff_pg) <= 5.5 else 2)
                 if abs(len(P) - len(G)) >= 2:
                     risk += 1
                 if (sU_ and not star(G)) or (star(G) and not sU_):
@@ -5822,13 +5874,13 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                 pg = lambda ids: sum(sum(1 for x in M.games.get(M.P[i]["team"], ()) if x in po) for i in ids)
                 offers.append({
                     "team": M.teams[U]["name"], "you_give": " + ".join(M.P[i]["name"] for i in G),
-                    "you_get": " + ".join(f"{M.P[i]['name']} ({M.P[i]['mean']:.0f})" for i in P),
+                    "you_get": " + ".join(f"{M.P[i]['name']} ({prof(i)['proj_ros']:.1f})" for i in P),
                     "your_gain": round(nT), "their_gain": round(nU), "balance": round(nT - nU),
-                    "your_gain_per_game": round(nT / avg_games, 1),
+                    "your_gain_per_game": round(nT / max(1.0, avg_g_t), 1),
                     "you_drop": ", ".join(M.P[i]["name"] for i in dT) or ("" if not sT else f"none ({len(G) - len(P)} open spot)"),
                     "they_drop": ", ".join(M.P[i]["name"] for i in dU) or ("" if not sU else f"none ({len(P) - len(G)} open spot)"),
                     "playoff_games_change": pg(P) - pg(G) if po else None,
-                    "looks_fair_at_glance": f"{glance:+.1f}/game for you",
+                    "looks_fair_at_glance": f"give {perc_g:.0f} vs get {perc_p:.0f} ({perc_diff_pg:+.1f}/g)",
                     "veto_risk": ["low", "medium", "high"][min(2, risk)],
                     "notes": "; ".join(notes), "_ok": okU and okT, "_okU": okU, "_miss": max(0.0, needU - nU) + max(0.0, needT - nT),
                     "_ids": P})
@@ -5868,14 +5920,13 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
 
 
 def trade_finder_html(M, r, path):
-    css_note = (f"<p class='note'>Trade value = value above replacement per game × games left, with playoff games "
-                f"counted {r['playoff_weight']:g}×. Uneven trades include the roster effect: the side getting more "
-                f"players drops its least valuable ones; the side getting fewer gets open spots (about +1 point per game "
-                f"each from streaming). Each team's offers are ones both sides should accept, best for you first. "
-                f"Superstars (projected over 40) cost about 20% extra unless one comes back. Owners' trade-block marks "
-                f"count: not likely costs 25% extra, likely is 5% cheaper. A side accepts a small loss (3% of the value "
-                f"traded); 'balance' is your gain minus theirs. 'Looks fair at a glance' compares points per game the way "
-                f"other managers will see it; that drives veto risk.</p>")
+    css_note = (f"<p class='note'>Trade value uses day-by-day teammate-adjusted ROS value (stripping injury exits &amp; "
+                f"1st-game-back rust and unwinding short-term teammate-injury boosts when injured teammates return), "
+                f"with playoff games counted {r['playoff_weight']:g}×. Uneven trades include forced drops or "
+                f"diminishing-returns open-spot streaming value scaled by playoff-weighted games (identical to Trade Check). "
+                f"Superstars (playoff projection over 40) cost about 20% extra unless one comes back. Owners' trade-block marks "
+                f"count: not likely costs 25% extra, likely is 5% cheaper. 'Looks fair at a glance' compares perceived "
+                f"regular-season excess using raw season averages (driving veto risk, identical to Trade Check).</p>")
     offers = r["offers"]
     body = [f"<h1>Trade finder: {r['team']}</h1>", "<h3>You give</h3>", tbl(r["give"]), css_note]
     if len(offers):

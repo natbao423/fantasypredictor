@@ -259,6 +259,63 @@ class TestTradeUpgrades(unittest.TestCase):
         tf = fm.trade_finder(M, ["Pascal Siakam", "Jaylen Brown"], per_team=2)
         self.assertIn("offers", tf)
 
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_player_html_and_app_dropdown_switcher(self):
+        import tempfile
+        import app
+        M = get_snapshot_model()
+        bam = next(p for p in M.P.values() if p["name"] == "Bam Adebayo")
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "player_bam.html")
+            fm.player_html(M, bam, p)
+            with open(p, encoding="utf-8") as fh:
+                doc = fh.read()
+        self.assertIn("fm-player-roster", doc)
+        bar = app.player_switcher_bar(doc)
+        self.assertIn("<select id='fm-player-select' name='name'", bar)
+        self.assertIn("value='Bam Adebayo' selected", bar)
+        self.assertIn("Your team (France)", bar)
+        self.assertIn("Other rostered players", bar)
+        self.assertIn("Free agents / Waivers", bar)
+        self.assertIn("Victor Wembanyama", bar)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_cross_view_consistency_across_trade_finder_report_and_profile(self):
+        M = get_snapshot_model()
+        df_all = M.players_table()
+        t = M.trade(["Pascal Siakam", "Jaylen Brown"], ["Stephon Castle"])
+        tf = fm.trade_finder(M, ["Pascal Siakam", "Jaylen Brown"], per_team=3)
+
+        # 1. Playoff rounds dynamically sum to playoff_sps()
+        rds = M.playoff_rounds()
+        self.assertGreaterEqual(len(rds), 2)
+        self.assertEqual({sp for _, sps in rds for sp in sps}, M.playoff_sps())
+
+        # 2. Castle & Jaylen Brown match identically across Player Profile, trade(), Weekly Report, and trade_finder()
+        for nm in ("Stephon Castle", "Jaylen Brown", "Pascal Siakam"):
+            p = next(x for x in M.P.values() if x["name"] == nm)
+            prof = fm.player_stats_summary(M, p)
+            t_row = next(r for r in t["rows"] if r["player"] == nm)
+            w_row = df_all[df_all["player"] == nm].iloc[0]
+            self.assertEqual(round(prof["po_excess"]), t_row["value"], f"{nm} PO val mismatch: profile vs trade")
+            self.assertEqual(round(prof["plays_pct"] * 100), t_row["plays_pct"], f"{nm} plays_pct mismatch")
+            self.assertEqual(prof["g_r1"] + prof["g_r2"], t_row["playoff_games"], f"{nm} playoff games mismatch")
+            self.assertAlmostEqual(w_row["value_above_repl_per_game"], round(M.ros(p["id"]), 2), places=2)
+            self.assertEqual(w_row["ros_projection"], t_row["ros_proj"])
+            self.assertEqual(w_row["playoff_projection"], t_row["playoff_proj"])
+            if nm in ("Pascal Siakam", "Jaylen Brown"):
+                gv_row = tf["give"][tf["give"]["player"] == nm].iloc[0]
+                self.assertEqual(gv_row["trade_value"], t_row["value"], f"{nm} trade_finder give vs trade mismatch")
+                self.assertEqual(gv_row["plays_pct"], t_row["plays_pct"])
+
+        # 3. Every offer in trade_finder() matches M.trade() net exactly
+        if len(tf["offers"]):
+            first = tf["offers"].iloc[0]
+            get_names = [s.split(" (")[0].strip() for s in first["you_get"].split(" + ")]
+            chk = M.trade(["Pascal Siakam", "Jaylen Brown"], get_names)
+            self.assertEqual(first["your_gain"], round(chk["net"]),
+                             f"trade_finder your_gain {first['your_gain']} != trade net {round(chk['net'])}")
+
 
 if __name__ == "__main__":
     unittest.main()
