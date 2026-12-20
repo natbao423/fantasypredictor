@@ -1,0 +1,212 @@
+"""Regression and invariant test suite for fantasy_model.py.
+
+Runs completely offline with stdlib unittest (also pytest-compatible):
+    .venv/bin/python -m unittest discover -s tests -v
+"""
+import copy
+import datetime as dt
+import os
+import sys
+import unittest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
+
+import numpy as np
+import fantasy_model as fm
+
+LIVE_DEC19 = "/Users/nathanbao/.gemini/antigravity/brain/24512205-dc0e-4cab-b226-0faedacd7cea/scratch/live_dec19"
+HAS_SNAPSHOT = os.path.isdir(LIVE_DEC19) and os.path.isfile(os.path.join(ROOT, "config.json"))
+
+_CACHED_MODEL = None
+
+
+def get_snapshot_model():
+    global _CACHED_MODEL
+    if _CACHED_MODEL is None:
+        cfg = fm.load_config(os.path.join(ROOT, "config.json"))
+        _CACHED_MODEL = fm.Model(cfg, offline=LIVE_DEC19).load()
+    return _CACHED_MODEL
+
+
+class TestPreviouslyFixedBugs(unittest.TestCase):
+    """Guardrails ensuring previously fixed bugs stay fixed."""
+
+    def test_haliburton_newer_reeval_beats_stale_available(self):
+        now = dt.datetime(2026, 12, 19, 18, 0, tzinfo=fm.ET)
+        items = [
+            (dt.datetime(2026, 12, 18, 15, 0, tzinfo=fm.ET),
+             "haliburton (hamstring) will be re-evaluated in approximately three weeks",
+             "haliburton suffered a hamstring strain and will be re-evaluated in approximately three weeks."),
+            (dt.datetime(2026, 12, 15, 18, 0, tzinfo=fm.ET),
+             "haliburton available wednesday",
+             "haliburton will play wednesday against the hornets."),
+        ]
+        r = fm.news_return(items, now)
+        self.assertIsNotNone(r)
+        self.assertEqual(r["kind"], "reeval")
+        self.assertEqual(r["reeval_date"], dt.date(2027, 1, 8))
+        # Hamstring buffer (+7d): est return 1/15
+        self.assertEqual(r["back"], dt.date(2027, 1, 15))
+        self.assertLessEqual(r["p"], 0.40)
+
+    def test_injury_type_reeval_buffers(self):
+        now = dt.datetime(2026, 12, 19, 18, 0, tzinfo=fm.ET)
+        # Foot/knee/back -> +10d; hamstring/calf -> +7d; ankle/shoulder -> +5d
+        foot = fm.news_return([(now, "player (foot) will be re-evaluated in two weeks", "")], now)
+        ham = fm.news_return([(now, "player (hamstring) will be re-evaluated in two weeks", "")], now)
+        ank = fm.news_return([(now, "player (ankle) will be re-evaluated in two weeks", "")], now)
+        self.assertEqual((foot["back"] - foot["reeval_date"]).days, 10)
+        self.assertEqual((ham["back"] - ham["reeval_date"]).days, 7)
+        self.assertEqual((ank["back"] - ank["reeval_date"]).days, 5)
+
+    def test_injury_exit_mask_requires_proven_recovery(self):
+        # 6 games played, normal ~32m, SP 10 exited at 8m and missed SP 12
+        team_games = [2, 4, 6, 8, 10, 12, 14, 16]
+        # Before returning (no full game after SP 10): MUST NOT exclude (1st-game-back rust)
+        played_unrec = [2, 4, 6, 8, 10]
+        mins_unrec = np.array([32.0, 31.0, 33.0, 30.0, 8.0])
+        m1 = fm.injury_exit_mask(played_unrec, mins_unrec, team_games, before_sp=14)
+        self.assertFalse(m1.any(), "Must not exclude exit before >=1 full game back")
+
+        # After 1 full game back at SP 14 (30m >= 80% normal): MUST exclude SP 10
+        played_rec = [2, 4, 6, 8, 10, 14]
+        mins_rec = np.array([32.0, 31.0, 33.0, 30.0, 8.0, 30.0])
+        m2 = fm.injury_exit_mask(played_rec, mins_rec, team_games, before_sp=16)
+        self.assertEqual(m2.tolist(), [False, False, False, False, True, False])
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_snapshot_previously_fixed_players(self):
+        M = get_snapshot_model()
+        # De'Aaron Fox must not show ACTIVE
+        fox = next(p for p in M.P.values() if p["name"] == "De'Aaron Fox")
+        self.assertTrue(M.display_status(fox).startswith("OUT"), M.display_status(fox))
+        self.assertEqual(M.p_play(fox, M.cur_sp), 0.0)
+
+        # Haliburton & Jalen Johnson must stay on re-eval and not be activated off IR in W10
+        hali = next(p for p in M.P.values() if p["name"] == "Tyrese Haliburton")
+        self.assertIn("re-eval 1/8", M.display_status(hali))
+        self.assertEqual(M.p_play(hali, M.cur_sp), 0.0)
+
+        # Dylan Harper recovered injury exit (SP 50, 8m) excluded from mean
+        dh = next(p for p in M.P.values() if p["name"] == "Dylan Harper")
+        self.assertIn(50, dh["injury_exits"])
+        self.assertGreater(dh["mean"], 33.0)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_stream_slot_curve_with_none_move_limit(self):
+        cfg = fm.load_config(os.path.join(ROOT, "config.json"))
+        cfg["weekly_move_limit"] = None
+        M2 = fm.Model(cfg, offline=LIVE_DEC19).load()
+        deltas, eff = M2.stream_slot_curve()
+        self.assertEqual(len(deltas), 13)
+        self.assertGreater(deltas[0], 0.0)
+
+
+class TestNewBugFixes(unittest.TestCase):
+    """Tests for the 7 bugs found in the full codebase audit."""
+
+    def test_bug1_season_ending_and_indefinite_injuries(self):
+        now = dt.datetime(2026, 12, 19, 18, 0, tzinfo=fm.ET)
+        acl = fm.news_return(
+            [(now, "mitchell suffered a torn acl and mcl in his left knee and will miss the remainder of the season.", "")],
+            now,
+        )
+        self.assertIsNotNone(acl)
+        self.assertEqual(acl["kind"], "season_out")
+        self.assertEqual(acl["p"], 0.0)
+
+        indef = fm.news_return([(now, "player (foot) is out indefinitely after surgery.", "")], now)
+        self.assertIsNotNone(indef)
+        self.assertEqual(indef["kind"], "long_out")
+
+        # Retrospective mention ("after returning from a fractured thumb") must NOT trigger long_out
+        kyrie = fm.news_return(
+            [(now, "irving (knee) has been ruled out for thursday's game.",
+              "irving will sit out the back-to-back after returning from a fractured left thumb wednesday.")],
+            now,
+        )
+        self.assertIsNone(kyrie)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug1_snapshot_ajay_mitchell_out_for_season(self):
+        M = get_snapshot_model()
+        am = next(p for p in M.P.values() if p["name"] == "Ajay Mitchell")
+        self.assertFalse(am.get("short_out"), "Season-ending torn ACL must NOT be marked short_out")
+        self.assertEqual(M.p_play(am, M.cur_sp + 4), 0.0)
+        self.assertIn("season", M.display_status(am).lower())
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug2_short_out_zeros_next_team_game_when_off_today(self):
+        M = get_snapshot_model()
+        sb = next(p for p in M.P.values() if p["name"] == "Scottie Barnes")
+        # Sat 12/19 is off day; Sun 12/20 is next game (ruled out for Sunday's tilt)
+        next_g = min(g for g in M.games[sb["team"]] if g >= M.cur_sp)
+        self.assertEqual(M.p_play(sb, next_g), 0.0, f"Ruled out for next game {M.label(next_g)} must be 0.0")
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug3_traded_players_do_not_corrupt_streak_exits_or_teammates(self):
+        M = get_snapshot_model()
+        dunn = next(p for p in M.P.values() if p["name"] == "Kris Dunn")
+        rui = next(p for p in M.P.values() if p["name"] == "Rui Hachimura")
+        ag = next(p for p in M.P.values() if p["name"] == "Aaron Gordon")
+        # Traded after SP 58 (DEN only played SP 59 before SP 61 -> out_streak must be <= 1, not 3)
+        self.assertLessEqual(dunn["out_streak"], 1)
+        self.assertLessEqual(rui["out_streak"], 1)
+        # Traded before playing any DEN games -> must have 0 empirical teammate effects fitted on LAC games
+        self.assertEqual([t for t in dunn["tm"] if t["n_without"] > 0 or t["n_with"] > 0], [])
+        self.assertEqual([t for t in rui["tm"] if t["n_without"] > 0 or t["n_with"] > 0], [])
+        # Aaron Gordon's old DEN game must not trigger a false LAC injury exit
+        self.assertEqual(ag["injury_exits"], [])
+        self.assertLessEqual(ag["out_streak"], 2)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug4_simulate_ir_symmetry(self):
+        M = get_snapshot_model()
+        w10 = M.cur_week + 1
+        orig_me = M.me
+        try:
+            # Find team paired with France in week 10
+            M.me = 6
+            opp = M.opp_of(w10)
+            s_me = M.simulate(w10, n=3000)
+            M.me = opp
+            s_op = M.simulate(w10, n=3000)
+            # Remove opponent streaming add-on; remaining expected team totals must match symmetrically
+            opp_as_op = float(s_me["op"].mean()) - s_me["opp_stream"]
+            opp_as_me = float(s_op["me"].mean())
+            self.assertAlmostEqual(opp_as_op, opp_as_me, delta=12.0,
+                                   msg=f"Asymmetric simulation: as opp={opp_as_op:.1f} vs as me={opp_as_me:.1f}")
+        finally:
+            M.me = orig_me
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug5_unscheduled_playoff_week_does_not_crash(self):
+        M = get_snapshot_model()
+        s = M.simulate(21, n=200)
+        self.assertIsNone(s["opp"])
+        self.assertGreater(float(s["me"].mean()), 0.0)
+        p = M.plan(21, moves=1)
+        self.assertIn("start", p)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_bug6_check_fresh_outs_idempotent_and_uses_snapshot_date(self):
+        cfg = fm.load_config(os.path.join(ROOT, "config.json"))
+        M2 = fm.Model(cfg, offline=LIVE_DEC19).load()
+        hali = next(p for p in M2.P.values() if p["name"] == "Tyrese Haliburton")
+        jj = next(p for p in M2.P.values() if p["name"] == "Jalen Johnson")
+        before = (M2.display_status(hali), M2.p_play(hali, M2.cur_sp), M2.display_status(jj), M2.p_play(jj, M2.cur_sp))
+        M2.check_fresh_outs()
+        after = (M2.display_status(hali), M2.p_play(hali, M2.cur_sp), M2.display_status(jj), M2.p_play(jj, M2.cur_sp))
+        self.assertEqual(before, after, "Second check_fresh_outs() call must be idempotent")
+
+    def test_bug7_refresh_live_preserves_box_stats(self):
+        # Verify refresh_live source constructs log entry with "box": box_stats(...)
+        import inspect
+        src = inspect.getsource(fm.Model.refresh_live)
+        self.assertIn("box_stats", src, "refresh_live() must preserve 'box' stats in today's log entry")
+
+
+if __name__ == "__main__":
+    unittest.main()

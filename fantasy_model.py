@@ -149,7 +149,15 @@ class ESPN:
             with open(os.path.join(self.offline, name + ".json")) as f:
                 return json.load(f)
         headers = {"X-Fantasy-Filter": json.dumps(filt)} if filt else {}
-        r = self.sess.get(url, params=params, headers=headers, timeout=30)
+        import requests
+        for attempt in range(2):
+            try:
+                r = self.sess.get(url, params=params, headers=headers, timeout=30)
+                break
+            except (requests.exceptions.ConnectionError, requests.exceptions.Timeout):
+                if attempt == 1:
+                    raise
+                time.sleep(0.5)
         if r.status_code in (401, 403):
             sys.exit("ESPN refused the request: your login has probably expired. "
                      "Open Fantasy Model and click 'ESPN login' (or run: python fantasy_model.py setup).")
@@ -186,8 +194,32 @@ _NUM = {"one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6, "seven":
 _N = r"(\d+|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|several|a few|a couple|an|a)"
 # Injury news is judged by its headline (e.g. "Grizzlies' Cameron Boozer: Out at least four weeks").
 # Game recaps ("Strong outing in win") are ignored, so stats can't be mistaken for injuries.
-_H_LONG = re.compile(r"season-ending|out for (the )?season|out indefinitely|\bsurgery\b|\btorn\b|\bfractur")
+_H_SEASON = re.compile(
+    r"season-ending|out for (?:the )?(?:remainder of (?:the )?)?season|"
+    r"miss(?:ing)? (?:the )?(?:rest|remainder) of (?:the )?season|"
+    r"shut down for (?:the )?season|\btorn (?:acl|achilles)\b")
+_H_LONG = re.compile(
+    r"season-ending|out for (?:the )?(?:remainder of (?:the )?)?season|"
+    r"miss(?:ing)? (?:the )?(?:rest|remainder) of (?:the )?season|"
+    r"shut down for (?:the )?season|out indefinitely|no timetable|\bsurgery\b|\btorn\b|\bfractur")
 _H_NOT_BACK = re.compile(r"\b(won't|will not|not|unlikely to|doubtful to|no timetable)\b")
+_H_LONG_PAST = re.compile(r"\b(?:return(?:ing|ed)? from|play(?:ing|ed)? through|recover(?:ing|ed)? from|"
+                          r"offseason|last season|previous|prior)\b[^.;]{0,35}$")
+
+
+def _is_long_injury(head, story):
+    """True when news describes an active season-ending, indefinite, surgical, torn, or fractured absence
+    (ignoring retrospective mentions like 'returning from a fractured thumb' or 'offseason surgery')."""
+    if _H_LONG.search(head):
+        return True
+    if not _H_OUT.search(head):
+        return False
+    snip = story[:300]
+    for m in _H_LONG.finditer(snip):
+        prefix = snip[max(0, m.start() - 45):m.start()]
+        if not _H_LONG_PAST.search(prefix):
+            return True
+    return False
 _H_BACK = re.compile(r"\b(cleared|will play|available|returns?|returning|back in (the )?lineup|set to return|"
                      r"will suit up|good to go|activated|in lineup|will start|starting|plays through|active)\b")
 _H_OUT = re.compile(r"\b(out|ruled out|won't play|will not play|sidelined|miss|misses|missing|inactive|sits|"
@@ -305,7 +337,7 @@ def injury_from_news(items, cutoff, lookback_days=35):
     recent = [x for x in items if x[0] <= cutoff and (cutoff - x[0]).days <= lookback_days]
     pending_out = None
     for when, head, story in recent:  # newest first
-        if _H_LONG.search(head) or (_H_OUT.search(head) and _H_LONG.search(story[:300])):
+        if _is_long_injury(head, story):
             return {"status": "OUT", "back": (when + dt.timedelta(weeks=10)).date(), "when": when, "reeval": False}
         if _H_BACK.search(head) and not _H_NOT_BACK.search(head) and not _H_OUT.search(head):
             return pending_out or {"status": "ACTIVE", "back": None, "when": when, "reeval": False}
@@ -368,8 +400,14 @@ def news_return(items, now, lookback_days=10):
     seen_out = False
     for when, head, story in [x for x in items if x[0] <= now and (now - x[0]).days <= 21]:
         age_days = (now - when).days
-        if _H_LONG.search(head) or (_H_OUT.search(head) and _H_LONG.search(story[:300])):
-            return None  # season-ending or surgery: never fall back to stale older target dates
+        if _is_long_injury(head, story):
+            if _H_SEASON.search(head) or _H_SEASON.search(story[:300]):
+                return {"back": today + dt.timedelta(days=180), "p": 0.0,
+                        "how": "out for the season (from news)", "when": when,
+                        "headline": head, "kind": "season_out"}
+            return {"back": None, "p": None,
+                    "how": "long-term / indefinite injury (from news)", "when": when,
+                    "headline": head, "kind": "long_out"}  # never fall back to stale targets or short_out
         # 1) Check for a stated duration / re-evaluation timeline on this item FIRST (newest wins!)
         if _H_OUT.search(head) or (_INJ_SENT.search(head) and not _STAT_SENT.search(head)) \
                 or (_H_BACK.search(head) and _H_NOT_BACK.search(head)):
@@ -413,6 +451,8 @@ def news_return(items, now, lookback_days=10):
                                     "when": when, "headline": head, "kind": "target"}
             continue
         # 2) Only inspect "back" / weekday target items if NO newer OUT item has superseded them
+        if seen_out and _H_BACK.search(head) and not _H_NOT_BACK.search(head) and not _H_OUT.search(head):
+            break  # reached a prior clearance; anything older belongs to a previous, resolved injury
         if not seen_out and age_days <= lookback_days:
             if _H_BACK.search(head) and not _H_NOT_BACK.search(head) and not _H_OUT.search(head) \
                     and not _TARGET.search(head):
@@ -527,7 +567,10 @@ def load_ages(offline=None, path=None, max_days=7, log=print):
     path = path or os.path.join(HERE, ".ages.json")
     if offline:
         f = os.path.join(offline, "ages.json")
-        return {int(k): v for k, v in json.load(open(f)).items()} if os.path.exists(f) else {}
+        if not os.path.exists(f):
+            return {}
+        with open(f) as fh:
+            return {int(k): v for k, v in json.load(fh).items()}
     try:
         with open(path) as f:
             c = json.load(f)
@@ -1175,6 +1218,9 @@ class Model:
         raw = p.get("espn_inj") or p.get("inj") or "ACTIVE"
         o = self.get_override(p["name"])
         today = self.sp_date(self.cur_sp) if getattr(self, "cur_sp", None) else dt.date.today()
+        if o and o.get("kind") == "season_out":
+            base = raw if raw != "ACTIVE" else "OUT"
+            return f"{base} (season)"
         if o and o.get("back"):
             try:
                 bd = dt.date.fromisoformat(o["back"])
@@ -1482,9 +1528,10 @@ class Model:
                     for st in x["player"].get("stats") or []:
                         if (p and st.get("statSourceId") == 0 and st.get("statSplitTypeId") == 5
                                 and st.get("scoringPeriodId") == self.cur_sp):
+                            st_map = st.get("stats") or {}
                             p["all_logs"][self.cur_sp] = p["logs"][self.cur_sp] = {
-                                "pts": st.get("appliedTotal", 0.0), "min": (st.get("stats") or {}).get("40", 0),
-                                "sh": shot_stats(st.get("stats"))}
+                                "pts": st.get("appliedTotal", 0.0), "min": st_map.get("40", 0),
+                                "sh": shot_stats(st_map), "box": box_stats(st_map)}
         self._cache = {}
         return why
 
@@ -1494,6 +1541,10 @@ class Model:
         out until that day, then that day's chance (e.g. 70% for 'targeting'), then normal. A player just ruled
         out (one game missed at most) with no timeline is treated as day to day. Your own notes in Settings
         always win. Without news (offline, network refused), ESPN's status stands."""
+        for p_ in self.P.values():
+            if "espn_inj" in p_:
+                p_["inj"] = p_.pop("espn_inj")
+            p_.pop("short_out", None)
         self.fresh_outs, self.news_info, self.news_overrides = {}, {}, {}
         if getattr(self, "backtest_mode", False):
             return
@@ -1517,7 +1568,9 @@ class Model:
             from concurrent.futures import ThreadPoolExecutor
             with ThreadPoolExecutor(8) as ex:
                 res = list(ex.map(one, cands))
-        now = dt.datetime.now(ET)
+        now = (dt.datetime.combine(self.sp_date(self.cur_sp), dt.time(23, 59), tzinfo=ET)
+               if self.offline and getattr(self, "cur_sp", None) and getattr(self, "sp1_date", None)
+               else dt.datetime.now(ET))
         today = now.date()
         for p, items in res:
             if items is None:
@@ -1529,12 +1582,19 @@ class Model:
             if p["name"] in self.cfg.get("overrides", {}):
                 continue  # your note wins
             r = news_return(items, now)
+            if r and r.get("kind") == "long_out":
+                self.fresh_outs[p["id"]] = r["how"]
+                continue  # leave ESPN OUT status intact; never downgrade to short_out (DTD)
             if r and r["back"]:
                 back = max(r["back"], today)
                 kind = r.get("kind", "target")
                 p["espn_inj"] = p["inj"]
                 p["inj"] = "ACTIVE"  # out until the return/re-eval day, then ramps or plays at r["p"]
-                if kind == "reeval":
+                if kind == "season_out":
+                    ov = {"back": back.isoformat(), "p": 0.0, "kind": "season_out",
+                          "until": back.isoformat(), "from_news": True}
+                    desc = r["how"]
+                elif kind == "reeval":
                     rd = r.get("reeval_date")
                     ov = {"back": back.isoformat(), "p": r["p"], "k_post": r.get("k_post", 3.5), "kind": "reeval",
                           "until": (back + dt.timedelta(days=21)).isoformat(), "from_news": True}
@@ -1725,8 +1785,26 @@ class Model:
         k = cfg["prior_weight_games"]
         has_last = la_adj is not None and p["last_gp"] >= 10
         k0 = getattr(self, "shrink_k", 0)
+        cur_tg = self.games.get(p["team"], ())
+        non_team = [s for s in played if s not in cur_tg]
+        team_since = (max(non_team) + 1) if non_team else 0
+        p["team_since"] = team_since
+        if team_since > 0:
+            old_played = [s for s in played if s < team_since]
+            best_tid, best_hit = None, 0
+            for tid_, gs_ in self.games.items():
+                if tid_ == p["team"]:
+                    continue
+                hit = sum(1 for s in old_played if s in gs_)
+                if hit > best_hit:
+                    best_tid, best_hit = tid_, hit
+            old_tg = (self.games.get(best_tid, ())
+                      if best_tid is not None and best_hit >= max(2, len(old_played) // 2) else ())
+            sched_p = {s for s in old_tg if s < team_since} | {s for s in cur_tg if s >= team_since}
+        else:
+            sched_p = cur_tg
         mins_arr = np.array([p["logs"][s]["min"] for s in played], dtype=float) if n else np.array([])
-        ex_mask = injury_exit_mask(played, mins_arr, self.games.get(p["team"], ()), self.cur_sp) if n >= 4 else np.zeros(n, dtype=bool)
+        ex_mask = injury_exit_mask(played, mins_arr, sched_p, self.cur_sp) if n >= 4 else np.zeros(n, dtype=bool)
         keep_m = ~ex_mask
         use_clean = bool(ex_mask.any()) and int(keep_m.sum()) >= 3
         pts_fit = pts[keep_m] if use_clean else pts
@@ -1754,12 +1832,12 @@ class Model:
         p["n"], p["recent"], p["prior"], p["played"] = n, m_raw, (la_adj if has_last else mu_season), played
         p["last_adj"] = la_adj
         p["adj_pts"] = {played[i]: float(pts[i]) for i in range(n)}
-        tg = sum(1 for s in self.games.get(p["team"], ()) if n and played[0] <= s < self.cur_sp)
+        tg = sum(1 for s in sched_p if n and played[0] <= s < self.cur_sp)
         miss = max(0, tg - sum(1 for s in played if s < self.cur_sp))
         p["miss_rate"] = (miss + 1) / (tg + 12)
         # team games missed in a row right before today (0 if he played the last one)
         streak = 0
-        for s_ in sorted((g for g in self.games.get(p["team"], ()) if g < self.cur_sp), reverse=True):
+        for s_ in sorted((g for g in sched_p if g < self.cur_sp), reverse=True):
             if s_ in p["logs"] and p["logs"][s_]["min"] > 0:
                 break
             streak += 1
@@ -1820,7 +1898,11 @@ class Model:
         p["tm"] = []
         if p["n"] < 6:
             return
-        played, logs = p["played"], p["logs"]
+        p_since = p.get("team_since", 0)
+        played = [s for s in p["played"] if s >= p_since]
+        if len(played) < 3:
+            return
+        logs = p["logs"]
         wmap = p.get("wmap_m") or p["wmap"]
         adj_pts = p.get("adj_pts") or {s: logs[s]["pts"] for s in played}
         wsum = sum(wmap.values())
@@ -1828,10 +1910,11 @@ class Model:
         for q in self.P.values():
             if q["team"] != p["team"] or q["id"] == p["id"] or q["n"] < 3 or q["avg_min"] < 18.0:
                 continue
-            qs = set(q["played"])
+            shared_since = max(p_since, q.get("team_since", 0))
+            qs = {s for s in q["played"] if s >= shared_since}
             on_team = q["logs"]  # a log entry (even 0 minutes) means he was on the roster that day
-            W = [s for s in played if s in qs]
-            WO = [s for s in played if s not in qs and s in on_team]
+            W = [s for s in played if s >= shared_since and s in qs]
+            WO = [s for s in played if s >= shared_since and s not in qs and s in on_team]
             if len(W) < 2 and len(WO) < 3:
                 continue
             pr_dm = self._tm_priors.get((p["id"], q["id"]), 0.0)
@@ -1916,11 +1999,13 @@ class Model:
         d = sp - self.cur_sp
         s = p["inj"]
         if s == "OUT" and p.get("short_out"):
-            # just ruled out, no timeline in the news: misses today, then probably back soon
+            # just ruled out, no timeline in the news: misses his next game, then probably back soon
             if sp == self.cur_sp:
                 return 0.0
-            k = sum(1 for g in self.games.get(p["team"], ()) if self.cur_sp < g <= sp)
-            return min(base, 0.55 if k <= 1 else (0.75 if k == 2 else base))
+            k = sum(1 for g in self.games.get(p["team"], ()) if self.cur_sp <= g <= sp)
+            if k <= 1:
+                return 0.0
+            return min(base, 0.55 if k == 2 else (0.75 if k == 3 else base))
         if s in ("OUT", "INJURY_RESERVE"):
             # The longer he has already been out, the longer he is likely to stay out:
             # chance he is back by his j-th team game from today = (j - 1) / (j - 1 + games already missed).
@@ -2212,8 +2297,8 @@ class Model:
             o = self.get_override(p["name"]) or {}
             if pid in planned:
                 sp_b = planned[pid]["from"]
-            elif o.get("kind") == "reeval":
-                continue  # re-evaluation checkup is not a confirmed return date; keep on IR until cleared
+            elif o.get("kind") in ("reeval", "season_out"):
+                continue  # re-evaluation checkup or season-ending injury: keep on IR until cleared
             elif o.get("back"):
                 sp_b = max(self.cur_sp, self.date_to_sp(o["back"]))
             elif p.get("short_out") and w > self.cur_week:
@@ -2332,6 +2417,8 @@ class Model:
         if w != self.cur_week or self.backtest_mode:
             return 0.0, 0.0
         m = self.matchup_entry(w)
+        if not m:
+            return 0.0, 0.0
         a, b = (m["home"], m["away"]) if m["home"]["teamId"] == self.me else (m["away"], m["home"])
         val = lambda t: t.get("totalPointsLive") if t.get("totalPointsLive") is not None else t.get("totalPoints", 0)
         return float(val(a) or 0), float(val(b) or 0)
@@ -2385,10 +2472,11 @@ class Model:
         return self.stream_estimate(tid) * (len(left) / len(all_days)) if all_days else 0.0
 
     def simulate(self, w, plan_me=None, plan_op=None, n=None, from_sp=None, seed=7, keep_players=False,
-                 calibrate_plan=True):
+                 calibrate_plan=True, opp=None):
         n = n or self.cfg["simulations"]
         rng = np.random.default_rng(seed)
-        opp = self.opp_of(w)
+        opp = self.opp_of(w) if opp is None else opp
+        eff_plan_me, _ = (plan_me, []) if plan_me is not None else self.opp_ir_plan(w, self.me)
         eff_plan_op, opp_ir_notes = (plan_op, []) if plan_op is not None else self.opp_ir_plan(w, opp)
         sps = self.rem_sps(w, from_sp)
         c = (0.0, 0.0) if (from_sp and from_sp > self.cur_sp) else self.cur_scores(w)
@@ -2396,8 +2484,8 @@ class Model:
         days, player_pts = [], {}
         week_offsets, h_state = {}, {}
         for sp in sps:
-            dl_me = self.day_list(self.me, sp, plan_me)
-            dl_op = self.day_list(opp, sp, eff_plan_op)
+            dl_me = self.day_list(self.me, sp, eff_plan_me)
+            dl_op = self.day_list(opp, sp, eff_plan_op) if opp is not None else ([], 0)
             day_ctx = {"sp": sp, "av": {}, "game_shocks": {}, "team_shocks": {}, "h_state": h_state}
             # Pre-sample availability for both sides on day `sp` so teammate boosts share exact game outcomes
             for dl in (dl_me, dl_op):
@@ -2405,7 +2493,7 @@ class Model:
                     if x["id"] not in day_ctx["av"]:
                         day_ctx["av"][x["id"]] = (x["p"], self._sample_av(x["id"], x["p"], n, rng, h_state))
             a, pa = self._sim_day(dl_me, n, rng, week_offsets, day_ctx)
-            b, _ = self._sim_day(dl_op, n, rng, week_offsets, day_ctx)
+            b, _ = self._sim_day(dl_op, n, rng, week_offsets, day_ctx) if opp is not None else (np.zeros(n), {})
             me_tot += a
             op_tot += b
             days.append((sp, a, b))
@@ -2442,12 +2530,12 @@ class Model:
                         w_tot += eg
                     frac_kept = (surv / w_tot) if w_tot > 0 else np.ones(n)
                     me_tot = me_tot + raw_gain * (gr * frac_kept - 1.0)
-        g = self.opp_stream_gain(opp, w, from_sp) if plan_op is None else 0.0
+        g = self.opp_stream_gain(opp, w, from_sp) if (opp is not None and plan_op is None) else 0.0
         if g > 0:  # the opponent's own future pickups, which aren't on their roster yet
             op_tot += rng.normal(g, 0.7 * g, n)
         live = {"me": [], "op": []}
         if self.cur_sp in sps and not (from_sp and from_sp > self.cur_sp):
-            live = {"me": self.live_remaining(self.me), "op": self.live_remaining(opp)}
+            live = {"me": self.live_remaining(self.me), "op": self.live_remaining(opp) if opp is not None else []}
             di = next((i for i, d in enumerate(days) if d[0] == self.cur_sp), None)
             for side, tot in (("me", me_tot), ("op", op_tot)):
                 for x in live[side]:
@@ -2564,10 +2652,12 @@ class Model:
         after = self.simulate(w, n=self.cfg["simulations"], from_sp=day_sp + 1)
         me, op = self.cur_scores(w)
         cur = me - op
-        de = self.day_exp(self.day_list(self.me, day_sp))[0] - self.day_exp(self.day_list(self.opp_of(w), day_sp))[0]
+        opp = self.opp_of(w)
+        de = self.day_exp(self.day_list(self.me, day_sp))[0] - (self.day_exp(self.day_list(opp, day_sp))[0] if opp is not None else 0.0)
         if day_sp == self.cur_sp:  # the rest of games already in progress
             de += sum(x["p"] * x["m"] for x in self.live_remaining(self.me))
-            de -= sum(x["p"] * x["m"] for x in self.live_remaining(self.opp_of(w)))
+            if opp is not None:
+                de -= sum(x["p"] * x["m"] for x in self.live_remaining(opp))
         mu, sd = after["margin"].mean(), after["margin"].std()
         z = {10: -1.2816, 25: -0.6745, 50: 0.0, 75: 0.6745}
         return {"current_margin": cur, "expected_day_margin": de, "after_mean": mu, "after_sd": sd,
@@ -2612,14 +2702,15 @@ class Model:
             return 1.0
         sps = self.rem_sps(w)
         c = self.cur_scores(w)
+        me_pl, _ = (base_plan, []) if base_plan is not None else self.opp_ir_plan(w, self.me)
         op_pl, _ = self.opp_ir_plan(w, opp)
-        me_e = c[0] + self.exp_pts(self.me, sps, base_plan)
+        me_e = c[0] + self.exp_pts(self.me, sps, me_pl)
         op_e = c[1] + self.exp_pts(opp, sps, op_pl) + self.opp_stream_gain(opp, w)
         if self.cur_sp in sps:
             me_e += sum(x["p"] * x["m"] for x in self.live_remaining(self.me))
             op_e += sum(x["p"] * x["m"] for x in self.live_remaining(opp))
         var = 0.0
-        for tid, pl in ((self.me, base_plan), (opp, op_pl)):
+        for tid, pl in ((self.me, me_pl), (opp, op_pl)):
             for sp in sps:
                 lst, slots = self.day_list(tid, sp, pl)
                 for x in lst[:slots]:
