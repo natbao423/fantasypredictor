@@ -208,5 +208,57 @@ class TestNewBugFixes(unittest.TestCase):
         self.assertIn("box_stats", src, "refresh_live() must preserve 'box' stats in today's log entry")
 
 
+class TestTradeUpgrades(unittest.TestCase):
+    """Tests for day-by-day teammate-adjusted ROS, rust/exit ROS filtering, and trade diagnostics."""
+
+    def test_ros_outlier_mask_strips_unrecovered_exit_and_return_rust(self):
+        # Normal ~34m, SP 20 injury exit (17m = 50%), missed SP 22/24/26/28/30, returned SP 32 at 25m (<80% normal)
+        tg = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30, 32]
+        played = [2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 32]
+        mins = np.array([34.0, 35.0, 33.0, 34.0, 36.0, 32.0, 35.0, 34.0, 33.0, 17.0, 25.0])
+        m_next = fm.injury_exit_mask(played, mins, tg, before_sp=34)
+        self.assertFalse(m_next.any(), "Next-game filter must keep unrecovered exit / 1st-game-back rust")
+        m_ros = fm.ros_outlier_mask(played, mins, tg, before_sp=34)
+        self.assertTrue(m_ros[-2], "ROS filter must exclude <=55% exit followed by >=2 missed games")
+        self.assertTrue(m_ros[-1], "ROS filter must exclude <80% 1st-game-back ramp after >=4 missed games")
+        self.assertFalse(m_ros[:-2].any())
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_castle_trade_catches_buy_high_sell_low_and_stack(self):
+        M = get_snapshot_model()
+        t = M.trade(["Pascal Siakam", "Jaylen Brown"], ["Stephon Castle"])
+        # Jaylen Brown healthy ROS baseline must recover above 37.5 while next-game mean stays ~34.7
+        jb_row = next(r for r in t["rows"] if r["player"] == "Jaylen Brown")
+        self.assertLess(jb_row["proj"], 35.5)
+        self.assertGreater(jb_row["ros_proj"], 37.5)
+        # Stephon Castle playoff projection must unwind below his near-term Fox-out projection
+        sc_row = next(r for r in t["rows"] if r["player"] == "Stephon Castle")
+        self.assertGreater(sc_row["near_3w"] - sc_row["playoff_proj"], 1.5)
+        # Trade must now evaluate negative (decline) with reasonable playoff fit delta and all 3 alerts
+        self.assertLess(t["net"], 0.0)
+        self.assertGreater(t["playoff_fit_delta"], -150.0)
+        self.assertLess(t["playoff_fit_delta"], 50.0)
+        joined = " | ".join(t["warnings"])
+        self.assertIn("Sell-low alert", joined)
+        self.assertIn("Buy-high alert", joined)
+        self.assertIn("SA stack", joined)
+        self.assertTrue(t["veto_ok"])
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_trade_html_and_trade_finder_run_cleanly(self):
+        import tempfile
+        M = get_snapshot_model()
+        t = M.trade(["Pascal Siakam", "Jaylen Brown"], ["Stephon Castle"])
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "trade.html")
+            fm.trade_html(M, t, p)
+            with open(p) as fh:
+                txt = fh.read()
+            self.assertIn("Trade alerts", txt)
+            self.assertIn("Playoff lineup fit", txt)
+        tf = fm.trade_finder(M, ["Pascal Siakam", "Jaylen Brown"], per_team=2)
+        self.assertIn("offers", tf)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -686,6 +686,38 @@ def injury_exit_mask(played, mins_arr, team_games, before_sp):
     return exits
 
 
+def ros_outlier_mask(played, mins_arr, team_games, before_sp):
+    """Identify transient injury-distorted games that should not depress a player's long-term ROS/trade baseline:
+    1) Verified injury exits (including unrecovered ones): played <= 55% of median minutes (when median >= 18)
+       and missed >= 2 consecutive team games strictly before `before_sp`, OR already flagged by injury_exit_mask;
+    2) 1st-game-back ramp/rust games: missed >= 4 team games since the prior played game and played < 80% of
+       normal minutes on return."""
+    n = len(played)
+    exits = injury_exit_mask(played, mins_arr, team_games, before_sp).copy()
+    if n < 4 or not team_games:
+        return exits
+    med_m = float(np.median(mins_arr))
+    if med_m < 18.0:
+        return exits
+    pset = set(played)
+    tg = sorted(g for g in team_games if g < before_sp)
+    for i, sp in enumerate(played):
+        if mins_arr[i] <= 0.55 * med_m:
+            after = [g for g in tg if g > sp]
+            if len(after) >= 2 and after[0] not in pset and after[1] not in pset:
+                exits[i] = True
+    ok_mask = ~exits
+    med_ok = float(np.median(mins_arr[ok_mask])) if ok_mask.any() else med_m
+    for i in range(1, n):
+        if exits[i]:
+            continue
+        prev_sp, sp = played[i - 1], played[i]
+        missed_between = sum(1 for g in tg if prev_sp < g < sp and g not in pset)
+        if missed_between >= 4 and mins_arr[i] < 0.80 * med_ok:
+            exits[i] = True
+    return exits
+
+
 def effective_prior_games(k, last_gp, has_last, k_new=0.0):
     """Prior precision in games: scales k by last-season sample size for veterans, or uses k_new for new players."""
     if has_last:
@@ -1250,6 +1282,7 @@ class Model:
         self.backtest_mode = False
         self.news_overrides = {}
         self._cache = {}
+        self._ros_cache = {}
         L = api.get("league", api.base, params=[("view", v) for v in
                     ["mSettings", "mStatus", "mTeam", "mRoster", "mMatchupScore", "mMatchup"]])
         self.L = L
@@ -1533,6 +1566,7 @@ class Model:
                                 "pts": st.get("appliedTotal", 0.0), "min": st_map.get("40", 0),
                                 "sh": shot_stats(st_map), "box": box_stats(st_map)}
         self._cache = {}
+        self._ros_cache = {}
         return why
 
     def check_fresh_outs(self, log=print):
@@ -1617,6 +1651,7 @@ class Model:
                 p["short_out"] = True
                 self.fresh_outs[p["id"]] = "short absence: no timeline in the news, treated as day to day"
         self._cache = {}
+        self._ros_cache = {}
 
     # ---------------- live games (today)
     def fetch_live(self):
@@ -1824,6 +1859,23 @@ class Model:
             k_m = k_pr if has_last else k
             mp = minutes_projection(pts_fit, mins_fit, k_m, prior_m, ch[0])
             p["mean"] = ch[1] * mp + (1 - ch[1]) * p["mean"]
+        # Long-term ROS/trade baseline: excludes unrecovered injury exits & 1st-game-back ramp games
+        ros_mask = ros_outlier_mask(played, mins_arr, sched_p, self.cur_sp) if n >= 4 else ex_mask
+        keep_ros = ~ros_mask
+        if bool(ros_mask.any()) and not np.array_equal(ros_mask, ex_mask) and int(keep_ros.sum()) >= 3:
+            pts_r, mins_r = pts[keep_ros], mins_arr[keep_ros]
+            m_ros, mu_r, k_pr_r, _, _ = bayes_projection(
+                pts_r, H, k, la_adj if has_last else None, p["last_gp"] if has_last else 0,
+                k_new=k0, repl=self.repl, mins=mins_r if len(pts_r) >= 3 else None
+            )
+            if ch != "points" and len(pts_r) >= 3:
+                mp_r = minutes_projection(pts_r, mins_r, k_pr_r if has_last else k, la_adj if has_last else mu_r, ch[0])
+                m_ros = ch[1] * mp_r + (1 - ch[1]) * m_ros
+            p["mean_ros"] = m_ros
+            p["ros_exits"] = [played[i] for i in range(n) if ros_mask[i]]
+        else:
+            p["mean_ros"] = p["mean"]
+            p["ros_exits"] = list(p["injury_exits"])
         psd = 0.3 * p["mean"] + 4
         p["sd"] = float(np.sqrt((weff * v * (n / (n - 1) if n > 1 else 1) + 6 * psd ** 2) / (weff + 6)))
         n_info = len(pts_fit) + (k_pr if has_last else max(float(k0), 3.0))
@@ -2022,19 +2074,21 @@ class Model:
             return 0.6 if d <= 1 else (0.8 if d <= 3 else base)
         return base
 
-    def day_mean(self, p, sp):
-        m = p["mean"]
+    def day_mean(self, p, sp, ros=False):
+        m = p.get("mean_ros", p["mean"]) if ros else p["mean"]
         o = self.get_override(p["name"])
         if o and o.get("mult"):
             m *= o["mult"]
         adj = 0.0
         for t in p["tm"]:
             q = self.P[t["q"]]
-            pq = self.p_play(q, sp)
+            pq = self.p_play(q, sp, raw=ros)
             if t["n_without"] < 3 and pq > TM_PRIOR_MIN_P:
                 continue
             adj += t["delta"] * ((1 - pq) - t["frac_wo"])
-        adj = float(np.clip(adj, -0.35 * p["mean"], 0.45 * p["mean"]))
+        adj = float(np.clip(adj, -0.35 * m, 0.45 * m))
+        if ros:
+            return max(0.0, (m + adj) * self.return_factor(p, sp))
         return max(0.0, (m + adj) * self.opp_factor(p, sp) * self.b2b_factor(p, sp) * self.return_factor(p, sp))
 
     def ramp_candidate(self, p):
@@ -2223,6 +2277,73 @@ class Model:
     def ros(self, pid):
         """Rest-of-season value per game above replacement."""
         return (self.P[pid]["mean"] - self.repl) * self.avail(pid)
+
+    def player_ros_profile(self, pid, playoff_weight=1.5):
+        """Day-by-day rest-of-season trade valuation for `pid`: integrates p_play(p, sp) and teammate-adjusted
+        day_mean(p, sp, ros=True) across every remaining game so short-term teammate injuries unwind cleanly
+        for future healthy weeks, current injuries only penalize the games actually missed, and playoff games
+        are valued at healthy playoff availability and role."""
+        rc = getattr(self, "_ros_cache", None)
+        if rc is None:
+            rc = self._ros_cache = {}
+        key = (pid, float(playoff_weight))
+        if key in rc:
+            return rc[key]
+        p = self.P[pid]
+        po = self.playoff_sps()
+        rem = sorted(s for s in self.games.get(p["team"], ()) if self.cur_sp <= s <= self.final_sp)
+        near_cut = self.cur_sp + 21
+        val = 0.0
+        near_val = 0.0
+        po_val = 0.0
+        exp_g = 0.0
+        exp_wg = 0.0
+        w_sum = 0.0
+        near_dm, near_n = 0.0, 0
+        po_dm, po_n, po_exp = 0.0, 0, 0.0
+        for sp in rem:
+            pp = self.p_play(p, sp, raw=True)
+            dm = self.day_mean(p, sp, ros=True)
+            vor = max(0.0, dm - self.repl)
+            is_po = sp in po
+            wt = playoff_weight if is_po else 1.0
+            v = pp * vor * wt
+            val += v
+            exp_g += pp
+            exp_wg += pp * wt
+            w_sum += wt
+            if sp < near_cut:
+                near_val += pp * vor
+                near_dm += dm
+                near_n += 1
+            if is_po:
+                po_val += pp * vor
+                po_dm += dm
+                po_n += 1
+                po_exp += pp
+        base_ros = p.get("mean_ros", p["mean"])
+        n_rem = len(rem)
+        traded_g = (sum(1 for s in p["played"] if s >= p["team_since"])
+                    if p.get("team_since", 0) > 0 else None)
+        out = {
+            "value": val,
+            "near_val": near_val,
+            "po_val": po_val,
+            "proj_now": p["mean"],
+            "proj_ros": base_ros,
+            "proj_near": (near_dm / near_n) if near_n else base_ros,
+            "proj_playoff": (po_dm / po_n) if po_n else base_ros,
+            "plays_pct": (exp_g / n_rem) if n_rem else self.avail(pid),
+            "po_plays_pct": (po_exp / po_n) if po_n else self.avail(pid),
+            "games_left": n_rem,
+            "playoff_games": po_n,
+            "wgames": w_sum,
+            "exp_wgames": exp_wg,
+            "ros_exits": len(p.get("ros_exits") or ()),
+            "traded_games": traded_g,
+        }
+        rc[key] = out
+        return out
 
     def ros_adj(self, pid, se_pen=0.0):
         """Uncertainty-discounted rest-of-season value per game above replacement."""
@@ -3186,6 +3307,7 @@ class Model:
                 self._teammates(p)
         self.fit_projection_checks(light)
         self._cache = {}
+        self._ros_cache = {}
 
     def realized(self, tid, w, plan=None, daily=None):
         """Points a plan would actually have scored: each day, start the 10 highest-projected
@@ -3332,17 +3454,16 @@ class Model:
         return tot
 
     def trade(self, give, get, playoff_weight=1.5):
-        """Evaluate a trade using the same playoff-weighted ROS math as trade_finder, including forced
-        drops on uneven trades (receiving more players) and roster-aware diminishing-returns open-spot value."""
+        """Evaluate a trade using day-by-day teammate-adjusted ROS value (player_ros_profile),
+        injury-exit/rust-cleaned long-term baselines, forced drops or diminishing-returns open-spot value,
+        actual 10-slot playoff lineup fit, team-stacking/role-shift warnings, confidence band, and veto check."""
         G, R = [self.find(x) for x in give], [self.find(x) for x in get]
-        po = self.playoff_sps()
+        po = sorted(self.playoff_sps())
+        po_set = set(po)
 
-        def wgames(i):
-            rem = [x for x in self.games.get(self.P[i]["team"], ()) if self.cur_sp <= x <= self.final_sp]
-            return len(rem) + (playoff_weight - 1.0) * sum(1 for x in rem if x in po)
-
-        val = lambda i: max(0.0, self.ros(i)) * wgames(i)
-        avg_g = float(np.mean([wgames(i) for i in G + R])) if (G + R) else 1.0
+        prof = lambda i: self.player_ros_profile(i, playoff_weight=playoff_weight)
+        val = lambda i: prof(i)["value"]
+        avg_g = float(np.mean([prof(i)["wgames"] for i in G + R])) if (G + R) else 1.0
         counts = ((self.L.get("settings") or {}).get("rosterSettings") or {}).get("lineupSlotCounts") or {}
         cap = sum(int(v) for k, v in counts.items() if str(k) != "13") if counts else int(self.cfg.get("active_roster_size", 13))
         my_active = self.roster_ids(self.me)
@@ -3350,28 +3471,132 @@ class Model:
         # Account for actual forced drops when receiving more players, or open spots when consolidating
         after_active = [i for i in my_active if i not in G] + [i for i in R if i not in my_active]
         excess = len(after_active) - cap_t
-        drops, spot_val = [], 0.0
+        drops, spot_val, open_n = [], 0.0, 0
         if excess > 0:
             drops = sorted(after_active, key=val)[:excess]
         elif len(G) > len(R):
             open_n = len(G) - len(R) if excess == 0 else -excess
             spot_val = self.open_spot_value(after_active, open_n, avg_g)
+        post_roster = [i for i in after_active if i not in drops]
         drop_val = sum(val(i) for i in drops)
         net = sum(map(val, R)) - sum(map(val, G)) - drop_val + spot_val
-        pg = lambda ids: sum(sum(1 for x in self.games.get(self.P[i]["team"], ()) if x in po) for i in ids)
-        rows = [{"side": side, "player": self.P[i]["name"], "proj": round(self.P[i]["mean"], 1),
-                 "plays_pct": round(self.avail(i) * 100), "games_left": self.rem_games(i),
-                 "playoff_games": sum(1 for x in self.games.get(self.P[i]["team"], ()) if x in po),
-                 "value": round(val(i))} for side, lst in (("give", G), ("get", R)) for i in lst]
+        near_net = sum(prof(i)["near_val"] for i in R) - sum(prof(i)["near_val"] for i in G) - sum(prof(i)["near_val"] for i in drops)
+        po_net = sum(prof(i)["po_val"] for i in R) - sum(prof(i)["po_val"] for i in G) - sum(prof(i)["po_val"] for i in drops)
+
+        # Actual 10-slot playoff lineup fit (before vs after across all playoff game days)
+        playoff_fit_delta = None
+        if po:
+            def po_roster_pts(ids, filler_n=0):
+                tot = 0.0
+                for sp in po:
+                    lst = []
+                    for pid in ids:
+                        p_ = self.P.get(pid)
+                        if p_ and sp in self.games.get(p_["team"], ()):
+                            lst.append((self.p_play(p_, sp, raw=True), self.day_mean(p_, sp, ros=True)))
+                    # Fill open roster spot(s) with static replacement-level player(s) (~50% of playoff days)
+                    for _ in range(filler_n):
+                        lst.append((0.50, float(self.repl)))
+                    if lst:
+                        lst.sort(key=lambda x: -x[1])
+                        tot += poisson_binomial_topk([x[0] for x in lst], [x[1] for x in lst], self.slots)[0]
+                return tot
+            po_spot = (self.open_spot_value(after_active, open_n, len(po) * 0.5) if open_n > 0 else 0.0)
+            playoff_fit_delta = po_roster_pts(post_roster, filler_n=open_n) - po_roster_pts(my_active) + po_spot
+
+        # Estimation uncertainty band (p25 / expected / p75)
+        var_net = 0.0
+        for i in G + R + drops:
+            pr = prof(i)
+            se_i = float(self.P[i].get("mean_se", 2.0))
+            if pr["traded_games"] is not None and pr["traded_games"] < 10:
+                se_i += 1.5
+            sig = se_i * pr["exp_wgames"]
+            var_net += sig * sig
+        net_sd = float(np.sqrt(var_net))
+        p25, p75 = net - 0.6745 * net_sd, net + 0.6745 * net_sd
+
+        # Actionable warnings: role-shift inflation, injury-rust sell-low, NBA team stacking, recent trade
+        warnings = []
+        for side, lst in (("give", G), ("get", R)):
+            for i in lst:
+                p_, pr = self.P[i], prof(i)
+                nm = p_["name"]
+                if pr["proj_near"] - pr["proj_playoff"] >= 1.5:
+                    tag = "Buy-high alert" if side == "get" else "Sell-high note"
+                    warnings.append(
+                        f"{tag} — {nm}: short-term {pr['proj_near']:.1f} (next 3w) drops to "
+                        f"{pr['proj_playoff']:.1f} once injured teammates return.")
+                if pr["proj_ros"] - pr["proj_now"] >= 1.5:
+                    tag = "Sell-low alert" if side == "give" else "Buy-low note"
+                    warnings.append(
+                        f"{tag} — {nm}: current {pr['proj_now']:.1f} is depressed by injury exit/return rust "
+                        f"(healthy ROS baseline {pr['proj_ros']:.1f}).")
+                if pr["traded_games"] is not None and pr["traded_games"] < 10:
+                    warnings.append(
+                        f"Recent NBA trade — {nm}: only {pr['traded_games']}g with {p_['abbr']} (elevated role uncertainty).")
+        by_nba = {}
+        for i in post_roster:
+            p_ = self.P.get(i)
+            if p_:
+                by_nba.setdefault(p_["team"], []).append(p_["name"])
+        added_teams = {self.P[i]["team"] for i in R}
+        for tid_, names in by_nba.items():
+            if tid_ in added_teams and len(names) >= 3:
+                warnings.append(
+                    f"{len(names)}-player {self.abbr.get(tid_, tid_)} stack ({', '.join(names)}) — "
+                    f"correlated blowout/rest risk and shared usage.")
+
+        # League veto / perceived fairness check (season-avg excess above replacement)
+        def perceived(ids):
+            tot = 0.0
+            for i in ids:
+                p_ = self.P[i]
+                sa = p_["season_avg"] if (p_.get("season_avg") is not None and p_["n"] > 0) else p_["mean"]
+                tot += max(0.0, sa - self.repl) * self.rem_games(i) * self.avail(i)
+            return tot
+        perc_give, perc_get = perceived(G), perceived(R)
+        if len(G) > len(R):
+            veto_ok = perc_give >= perc_get
+            veto_check = (f"Likely passes 2-for-1 fairness (perceived season excess: give {perc_give:.0f} vs get {perc_get:.0f})"
+                          if veto_ok else
+                          f"Veto risk on 2-for-1 (perceived season excess: give {perc_give:.0f} < get {perc_get:.0f})")
+        elif len(R) > len(G):
+            veto_ok = perc_get >= perc_give
+            veto_check = (f"Likely passes 1-for-2 fairness (perceived season excess: get {perc_get:.0f} vs give {perc_give:.0f})"
+                          if veto_ok else
+                          f"Veto risk on 1-for-2 (perceived season excess: get {perc_get:.0f} < give {perc_give:.0f})")
+        else:
+            diff_p = perc_get - perc_give
+            veto_ok = abs(diff_p) <= max(80.0, 0.25 * max(perc_give, perc_get, 1.0))
+            veto_check = f"Perceived season excess: give {perc_give:.0f} vs get {perc_get:.0f} ({diff_p:+.0f})"
+
+        pg = lambda ids: sum(sum(1 for x in self.games.get(self.P[i]["team"], ()) if x in po_set) for i in ids)
+        def mk_row(side, i):
+            pr = prof(i)
+            return {
+                "side": side, "player": self.P[i]["name"],
+                "proj": round(pr["proj_now"], 1),
+                "ros_proj": round(pr["proj_ros"], 1),
+                "near_3w": round(pr["proj_near"], 1),
+                "playoff_proj": round(pr["proj_playoff"], 1),
+                "plays_pct": round(pr["plays_pct"] * 100),
+                "games_left": pr["games_left"],
+                "playoff_games": pr["playoff_games"],
+                "value": round(pr["value"]),
+            }
+        rows = [mk_row(side, i) for side, lst in (("give", G), ("get", R)) for i in lst]
         for i in drops:
-            rows.append({"side": "forced_drop", "player": self.P[i]["name"], "proj": round(self.P[i]["mean"], 1),
-                         "plays_pct": round(self.avail(i) * 100), "games_left": self.rem_games(i),
-                         "playoff_games": sum(1 for x in self.games.get(self.P[i]["team"], ()) if x in po),
-                         "value": round(val(i))})
+            rows.append(mk_row("forced_drop", i))
         return {"rows": rows, "spot_value": spot_val, "drop_value": drop_val,
                 "drops": [self.P[i]["name"] for i in drops], "playoff_weight": playoff_weight,
-                "playoff_games_change": pg(R) - pg(G) if po else None,
-                "net": net, "per_game": net / max(1.0, avg_g)}
+                "playoff_games_change": pg(R) - pg(G) if po_set else None,
+                "playoff_fit_delta": playoff_fit_delta,
+                "near_net": near_net, "po_net": po_net,
+                "net": net, "per_game": net / max(1.0, avg_g),
+                "net_sd": net_sd, "p25": p25, "p75": p75,
+                "warnings": warnings, "veto_check": veto_check, "veto_ok": veto_ok,
+                "perceived_give": perc_give, "perceived_get": perc_get}
 
     # ---------------- lookup and tables
     def find(self, name):
@@ -5528,7 +5753,7 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
 
     def val(i):
         if i not in vcache:
-            vcache[i] = max(0.0, M.ros(i)) * games(i)
+            vcache[i] = M.player_ros_profile(i, playoff_weight=playoff_weight)["value"]
         return vcache[i]
 
     def tb(tid):
@@ -5631,8 +5856,10 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
         df = df.drop(columns=[c for c in df.columns if c.startswith("_")])
         if not po:
             df = df.drop(columns=["playoff_games_change"])
-    gv = pd.DataFrame([{"player": M.P[g]["name"], "nba_team": M.P[g]["abbr"], "projection": round(M.P[g]["mean"], 1),
-                        "plays_pct": round(100 * M.avail(g)), "games_left": M.rem_games(g),
+    gv = pd.DataFrame([{"player": M.P[g]["name"], "nba_team": M.P[g]["abbr"],
+                        "projection": round(M.player_ros_profile(g, playoff_weight=playoff_weight)["proj_ros"], 1),
+                        "plays_pct": round(100 * M.player_ros_profile(g, playoff_weight=playoff_weight)["plays_pct"]),
+                        "games_left": M.rem_games(g),
                         "playoff_games": sum(1 for x in M.games.get(M.P[g]["team"], ()) if x in po),
                         "trade_value": round(val(g)),
                         "your_status": TB_LABEL.get((t_status.get(str(g)) or t_status.get(g)), "")} for g in G])
@@ -5666,6 +5893,7 @@ def trade_finder_html(M, r, path):
 
 
 def trade_html(M, t, path):
+    import html
     import matplotlib
     matplotlib.use("Agg")
     _setup_fonts()
@@ -5674,11 +5902,24 @@ def trade_html(M, t, path):
     verdict = "Accept" if t["net"] > 20 else ("Decline" if t["net"] < -20 else "Close to even")
     kitems = [("Net", f"{t['net']:+.0f} season pts"), ("Per game", f"{t['per_game']:+.1f}"),
               ("Roster spot", f"{t['spot_value']:+.0f}"), ("Verdict", verdict)]
+    if t.get("p25") is not None and t.get("p75") is not None:
+        kitems.insert(1, ("Range (25–75%)", f"{t['p25']:+.0f} to {t['p75']:+.0f}"))
+    if t.get("playoff_fit_delta") is not None:
+        kitems.insert(3, ("Playoff lineup fit", f"{t['playoff_fit_delta']:+.0f} pts"))
     if t.get("drops"):
-        kitems.insert(3, ("Forced drop", ", ".join(t["drops"]) + f" (−{t.get('drop_value', 0):.0f})"))
+        kitems.insert(-1, ("Forced drop", ", ".join(t["drops"]) + f" (−{t.get('drop_value', 0):.0f})"))
     if t.get("playoff_games_change") is not None:
-        kitems.insert(2, ("Playoff games", f"{t['playoff_games_change']:+d}"))
+        kitems.insert(-1, ("Playoff games", f"{t['playoff_games_change']:+d}"))
     out = ["<h1>Trade check</h1>", kpi_row(kitems)]
+    if t.get("warnings"):
+        wlist = "".join(f"<li>{html.escape(w_)}</li>" for w_ in t["warnings"])
+        out.append(f"<div style='background:#fff4e5;border-left:4px solid #e67e22;padding:10px 14px;margin:12px 0;border-radius:4px'>"
+                   f"<b>Trade alerts</b><ul style='margin:6px 0 0 18px'>{wlist}</ul></div>")
+    if t.get("veto_check"):
+        bg = "#eef7ee" if t.get("veto_ok", True) else "#fdecea"
+        bc = "#2e7d32" if t.get("veto_ok", True) else "#c62828"
+        out.append(f"<p style='background:{bg};border-left:4px solid {bc};padding:8px 12px;border-radius:4px'>"
+                   f"<b>League fairness:</b> {html.escape(t['veto_check'])}</p>")
     fig, ax = plt.subplots(figsize=(7, 0.45 * len(df) + 1.2))
     y = np.arange(len(df))
     ax.barh(y, [v if sd == "get" else -v for v, sd in zip(df["value"], df["side"])],
@@ -5693,9 +5934,11 @@ def trade_html(M, t, path):
     out.append(img_tag(fig_to_b64(fig), fig))
     plt.close(fig)
     pw = t.get("playoff_weight", 1.5)
-    out.append(tbl(df) + f"<p>Value = (projection − replacement {M.repl:.1f}) × chance he plays × weighted games left "
-               f"(playoff games count {pw:g}×). Uneven trades include forced drops or open roster spots valued from "
-               f"the free-agent wire.</p>")
+    out.append(tbl(df) + f"<p>Value sums day-by-day teammate-adjusted (day_mean − replacement {M.repl:.1f}) × "
+               f"chance he plays across remaining games (playoff games count {pw:g}×). "
+               f"<b>ros_proj</b> strips injury exits &amp; 1st-game-back rust; <b>near_3w</b> vs <b>playoff_proj</b> "
+               f"shows short-term teammate-injury boosts unwinding when teammates return. "
+               f"<b>Playoff lineup fit</b> measures actual 10-starter playoff points gained/lost on your roster.</p>")
     html_report(out, path)
 
 
@@ -6129,7 +6372,17 @@ def main():
             print(f"Forced drop(s): {', '.join(t['drops'])} (-{t['drop_value']:.0f})")
         if t.get("playoff_games_change") is not None:
             print(f"Playoff games change: {t['playoff_games_change']:+d} (playoff weight {t['playoff_weight']:g}x)")
-        print(f"Roster spot value: {t['spot_value']:+.0f}\nNET: {t['net']:+.0f} season points ({t['per_game']:+.1f} per game)")
+        if t.get("playoff_fit_delta") is not None:
+            print(f"Playoff 10-slot lineup fit: {t['playoff_fit_delta']:+.0f} expected playoff pts")
+        print(f"Horizon breakdown: next 3w {t['near_net']:+.0f} | playoffs {t['po_net']:+.0f}")
+        print(f"Roster spot value: {t['spot_value']:+.0f}")
+        print(f"NET: {t['net']:+.0f} season points ({t['per_game']:+.1f} per game) | 25–75% range: {t['p25']:+.0f} to {t['p75']:+.0f}")
+        if t.get("veto_check"):
+            print(f"Veto check: {t['veto_check']}")
+        if t.get("warnings"):
+            print("Alerts:")
+            for w_ in t["warnings"]:
+                print(f"  - {w_}")
         if args.html:
             trade_html(M, t, args.html)
             print(f"Report: {args.html}")
