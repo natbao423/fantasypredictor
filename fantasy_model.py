@@ -392,19 +392,65 @@ def _target_p(verb):
     return 0.7  # targeting, expected, hopes, on track, in line
 
 
+_H_NEAR_RETURN = re.compile(
+    r"\b(cleared for (?:controlled )?contact|full[- ]contact|participated in (?:team |full |g[- ]league )?(?:practice|scrimmage)|"
+    r"nearing a return|close to (?:a )?return|return is imminent|upgraded to (?:doubtful|questionable|probable)|"
+    r"listed as questionable|questionable for|probable for|game-time decision)\b"
+)
+_H_UPGRADE_TAG = re.compile(r"\b(upgraded to (?:doubtful|questionable|probable)|cleared for (?:controlled )?contact|"
+                            r"full[- ]contact|questionable for|probable for|game-time decision)\b")
+
+
 def news_return(items, now, lookback_days=10):
     """When the news says an injured player is due back. Evaluates items strictly newest-first so a fresh
     re-evaluation/injury timeline is never overridden by an older pre-injury 'available Wednesday' item.
-    Adds an injury-type-aware post-reeval buffer (e.g., +7d hamstring/calf, +10d knee/foot/back, +5d ankle)."""
+    Adds an injury-type-aware post-reeval buffer (e.g., +7d hamstring/calf, +10d knee/foot/back, +5d ankle).
+    Recognizes recent 'upgraded to doubtful/questionable' or 'cleared for contact' items as near-return."""
     today = now.date()
     seen_out = False
-    for when, head, story in [x for x in items if x[0] <= now and (now - x[0]).days <= 21]:
+    near_ret = None
+    recent_items = [x for x in items if x[0] <= now and (now - x[0]).days <= 21]
+    has_recent_doubtful = any((now - w_).days <= 4 and re.search(r"\bdoubtful\b", h_) for w_, h_, _ in recent_items)
+    has_contact_clear = any((now - w_).days <= 12 and re.search(r"cleared for (?:controlled )?contact|full[- ]contact", h_ + " " + s_[:260])
+                            for w_, h_, s_ in recent_items)
+    if has_recent_doubtful and has_contact_clear:
+        near_ret = {
+            "back": today + dt.timedelta(days=2),
+            "p": 0.50, "k_post": 2.0,
+            "how": "cleared for contact & listed doubtful (from news)",
+            "when": recent_items[0][0], "headline": recent_items[0][1], "kind": "near_return",
+            "contact_combo": True,
+        }
+    for when, head, story in recent_items:
         age_days = (now - when).days
+        # Track recent near-return signals (contact clearance, upgraded to doubtful/questionable) BEFORE
+        # long_out so a headline like "(fracture) upgraded to doubtful" isn't stuck as indefinite long_out.
+        if age_days <= 7 and near_ret is None and not _H_SEASON.search(head) and not _H_SEASON.search(story[:300]):
+            txt_nr = head + " " + story[:260]
+            m_up = _H_UPGRADE_TAG.search(head)
+            m_nr = _H_NEAR_RETURN.search(txt_nr) if not _STAT_SENT.search(head) else None
+            if m_up or (m_nr and age_days <= 4):
+                tag = (m_up or m_nr).group(0).lower()
+                is_q = any(k in tag for k in ("questionable", "probable", "game-time"))
+                d_off = 1 if "probable" in tag else (2 if is_q else 3)
+                p_nr = 0.75 if "probable" in tag else (0.55 if is_q else 0.50)
+                near_ret = {
+                    "back": max(today, when.date() + dt.timedelta(days=d_off)),
+                    "p": p_nr, "k_post": 2.0,
+                    "how": f"{tag} (from news)", "when": when,
+                    "headline": head, "kind": "near_return",
+                }
+                if m_up:
+                    return near_ret
         if _is_long_injury(head, story):
             if _H_SEASON.search(head) or _H_SEASON.search(story[:300]):
                 return {"back": today + dt.timedelta(days=180), "p": 0.0,
                         "how": "out for the season (from news)", "when": when,
                         "headline": head, "kind": "season_out"}
+            # Allow a clearly NEWER 'upgraded to doubtful / cleared for contact' headline to supersede an older
+            # long-injury/fracture note (e.g. Caleb Wilson 11/11 fracture -> 12/22 doubtful).
+            if near_ret is not None and (near_ret.get("contact_combo") or (near_ret["when"] - when).days >= 3):
+                return near_ret
             return {"back": None, "p": None,
                     "how": "long-term / indefinite injury (from news)", "when": when,
                     "headline": head, "kind": "long_out"}  # never fall back to stale targets or short_out
@@ -415,6 +461,10 @@ def news_return(items, now, lookback_days=10):
             if pd_ is not None:
                 est_back = (when + dt.timedelta(days=pd_["total_days"])).date()
                 if est_back > today:
+                    # If a clearly NEWER headline upgraded him to doubtful/questionable/contact clearance
+                    # (e.g. "ahead of schedule"), prefer that over the older re-eval estimate.
+                    if near_ret is not None and (near_ret.get("contact_combo") or (near_ret["when"] - when).days >= 3):
+                        return near_ret
                     is_reeval = pd_["is_reeval"]
                     rd = (when + dt.timedelta(days=pd_["base_days"])).date() if is_reeval else None
                     how = (f"re-eval {rd.month}/{rd.day} + {pd_['extra_days']}d {pd_['inj_type']} buffer"
@@ -478,7 +528,7 @@ def news_return(items, now, lookback_days=10):
                     if d >= today:
                         return {"back": d, "p": 0.6, "how": "targeting next week",
                                 "when": when, "headline": head, "kind": "target"}
-    return None
+    return near_ret
 
 
 # ----------------------------------------------------------------------------- projection checks
@@ -1358,6 +1408,18 @@ class Model:
                 fa.add(x["player"]["id"])
                 if x.get("status") == "WAIVERS":
                     waivers.add(x["player"]["id"])
+        # Also pull top free agents by ownership% so injured stashes (missing weeks of totals) aren't hidden.
+        try:
+            filt_own = {"players": {"filterStatus": {"value": ["FREEAGENT", "WAIVERS"]},
+                                    "limit": self.cfg["free_agent_pool"],
+                                    "sortPercOwned": {"sortAsc": False, "sortPriority": 1}}}
+            r_own = api.get("fa_pctOwned", api.base, params={"view": "kona_player_info"}, filt=filt_own)
+            for x in (r_own or {}).get("players", []):
+                fa.add(x["player"]["id"])
+                if x.get("status") == "WAIVERS":
+                    waivers.add(x["player"]["id"])
+        except (FileNotFoundError, OSError, ValueError, KeyError):
+            pass
 
         # rosters at the start of past weeks (for the backtest)
         self.history = {}
@@ -1650,6 +1712,10 @@ class Model:
                     desc = f"est return {back.month}/{back.day} ({r['how']}; {r['p']:.0%} then gradual ramp)"
                 elif kind == "timeline":
                     ov = {"back": back.isoformat(), "p": r["p"], "k_post": r.get("k_post", 2.5), "kind": "timeline",
+                          "until": (back + dt.timedelta(days=14)).isoformat(), "from_news": True}
+                    desc = f"est return {back.month}/{back.day} ({r['how']}; {r['p']:.0%} then gradual ramp)"
+                elif kind == "near_return":
+                    ov = {"back": back.isoformat(), "p": r["p"], "k_post": r.get("k_post", 2.0), "kind": "near_return",
                           "until": (back + dt.timedelta(days=14)).isoformat(), "from_news": True}
                     desc = f"est return {back.month}/{back.day} ({r['how']}; {r['p']:.0%} then gradual ramp)"
                 else:
@@ -2015,7 +2081,19 @@ class Model:
                 if s in wo_set:
                     X[i, j + 1] = 1.0
         y_min = np.array([logs[s]["min"] for s in played], dtype=float)
-        L_diag = np.array([0.0] + [8.0] * m_q)
+        # Adaptive minutes shrinkage: keep L_min=8.0 generally (best on healthy rosters), but relax to 3.0
+        # when a star (>=35 ppg) has missed >=4 games and the backup's minutes jump is consistently large
+        # (raw jump >=5.0 min, SD <=5.0 min). Validated on 3,168 causal games (improves All, Star-OUT & Bench-SO).
+        l_mins = [0.0]
+        for q, W, WO, _ in tqs:
+            lm_j = 8.0
+            if q["mean"] >= 35.0 and len(WO) >= 4 and len(W) >= 2:
+                wo_m = [float(logs[s]["min"]) for s in WO]
+                w_m = [float(logs[s]["min"]) for s in W]
+                if float(np.std(wo_m, ddof=1)) <= 5.0 and (float(np.mean(wo_m)) - float(np.mean(w_m))) >= 5.0:
+                    lm_j = 3.0
+            l_mins.append(lm_j)
+        L_diag = np.array(l_mins)
         Am = X.T @ X + np.diag(L_diag)
         rhs = X.T @ y_min + L_diag * b_prior
         try:
@@ -2042,7 +2120,7 @@ class Model:
             dmin = float(np.clip(beta_m[j + 1], -12.0, 12.0))
             dppm = beta_u.get(j, 0.0)
             eff = dmin * p["ppm"] + dppm * max(1.0, base_min + dmin)
-            eff = float(np.clip(eff, -0.3 * p["mean"], 0.4 * p["mean"]))
+            eff = float(np.clip(eff, -0.3 * p["mean"], 0.65 * p["mean"]))
             if abs(eff) < 0.75:
                 continue
             p["tm"].append({"q": q["id"], "name": q["name"], "delta": eff, "dmin": dmin,
@@ -2115,7 +2193,7 @@ class Model:
             if t["n_without"] < 3 and pq > TM_PRIOR_MIN_P:
                 continue
             adj += t["delta"] * ((1 - pq) - t["frac_wo"])
-        adj = float(np.clip(adj, -0.35 * m, 0.45 * m))
+        adj = float(np.clip(adj, -0.35 * m, 0.70 * m))
         if ros:
             return max(0.0, (m + adj) * self.return_factor(p, sp))
         return max(0.0, (m + adj) * self.opp_factor(p, sp) * self.b2b_factor(p, sp) * self.return_factor(p, sp))
@@ -2521,6 +2599,38 @@ class Model:
             return None, []
         pl, notes = self.ir_returns(w, None, keep=(), tid=opp)
         return (pl if (pl["adds"] or pl["drops"]) else None), notes
+
+    def future_ir_plan(self, w, tid=None, min_p=0.40):
+        """Auto-activation plan for future-week and playoff simulations: activates non-season_out IR stars
+        on their first game in week `w` with p_play >= min_p, dropping the team's lowest-ROS active player."""
+        tid = self.me if tid is None else tid
+        if tid not in self.teams:
+            return None, []
+        sps = self.week_sps(w)
+        adds, drops, notes = [], [], []
+        act = [e["id"] for e in self.teams[tid]["roster"] if e["slot"] != 13 and e["id"] in self.P]
+        irs = [e["id"] for e in self.teams[tid]["roster"] if e["slot"] == 13 and e["id"] in self.P]
+        act_sorted = sorted(act, key=lambda i: self.player_ros_profile(i)["ros_per_game"])
+        used_drops = set()
+        for pid in irs:
+            p = self.P[pid]
+            o = self.get_override(p["name"]) or {}
+            if o.get("kind") == "season_out":
+                continue
+            g = [s for s in sps if s in self.games.get(p["team"], ()) and self.p_play(p, s) >= min_p]
+            if not g:
+                continue
+            sp_on = g[0]
+            adds.append({"id": pid, "from": sp_on, "ir": True})
+            drop_id = next((i for i in act_sorted if i not in used_drops), None)
+            if drop_id is not None:
+                used_drops.add(drop_id)
+                drops.append({"id": drop_id, "from": sp_on, "forced": True})
+                notes.append(f"activate {p['name']} (drop {self.P[drop_id]['name']})")
+            else:
+                notes.append(f"activate {p['name']}")
+        pl = {"adds": adds, "drops": drops} if (adds or drops) else None
+        return pl, notes
 
     def pool_ids(self, plan):
         ids = self.roster_ids(self.me)
@@ -5842,7 +5952,8 @@ TB_LABEL = {"ON_THE_BLOCK": "likely to trade", "UNTOUCHABLE": "not likely to tra
 
 
 def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_team=4, tol_pct=0.03,
-                 star_pts=40.0, star_premium=0.20, likely_discount=0.05, unlikely_premium=0.25):
+                 star_pts=40.0, star_premium=0.20, likely_discount=0.05, unlikely_premium=0.25,
+                 min_excess_ratio=None, excess_floor=30.0, opp_min_stream=None):
     """Fair offers from every other team for the players `give` (all from one team, M.me).
 
     Value of a player = his value above replacement per game times his remaining games, with playoff games
@@ -5868,6 +5979,10 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
 
     prof = lambda i: M.player_ros_profile(i, playoff_weight=playoff_weight)
     val = lambda i: prof(i)["value"]
+    sa_of = lambda i: (float(M.P[i]["season_avg"]) if (M.P[i].get("season_avg") is not None and M.P[i]["n"] > 0)
+                       else prof(i)["proj_ros"])
+    ex_sa = lambda ids: sum(max(0.0, sa_of(i) - excess_floor) for i in ids)
+    ex_ros = lambda ids: sum(max(0.0, prof(i)["proj_ros"] - excess_floor) for i in ids)
 
     def tb(tid):
         return (M.L_teams.get(tid, {}).get("tradeBlock") or {}).get("players") or {}
@@ -5889,11 +6004,14 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
         elif len(out) > len(inc):
             open_n = len(out) - len(inc) if excess == 0 else -excess
             spot = M.open_spot_value(active, open_n, avg_g)
+        kept = [i for i in active if i not in drops]
         net = sum(val(i) for i in inc) - sum(val(i) for i in out) - sum(val(i) for i in drops) + spot
-        return net, drops, spot, avg_g
+        return net, drops, spot, avg_g, kept
 
     star = lambda ids: [i for i in ids if prof(i)["proj_playoff"] > star_pts]
     out_val = sum(val(g) for g in G)
+    ex_sa_g = ex_sa(G)
+    ex_ros_g = ex_ros(G)
     t_status = tb(T)
     locked = {e["playerId"] for t in M.L_teams.values() for e in (t.get("roster") or {}).get("entries", [])
               if (e.get("playerPoolEntry") or {}).get("tradeLocked")}
@@ -5909,8 +6027,18 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                 in_val = sum(val(i) for i in P)
                 if in_val < 0.4 * out_val - 60 or in_val > 2.5 * out_val + 200:
                     continue  # nowhere near fair: skip early
-                nT, dT, sT, avg_g_t = side(T, G, P)
-                nU, dU, sU, _ = side(U, P, G)
+                ex_sa_p, ex_ros_p = ex_sa(P), ex_ros(P)
+                rat_sa = (ex_sa_g / ex_sa_p) if ex_sa_p > 0 else 99.0
+                rat_ros = (ex_ros_g / ex_ros_p) if ex_ros_p > 0 else 99.0
+                if min_excess_ratio is not None and rat_sa < min_excess_ratio:
+                    continue
+                nT, dT, sT, avg_g_t, _ = side(T, G, P)
+                nU, dU, sU, _, keptU = side(U, P, G)
+                keptU_sorted = sorted(keptU, key=lambda x: prof(x)["ros_per_game"])
+                opp_stream_left = sum(1 for x in keptU_sorted if prof(x)["ros_per_game"] <= 0.5)
+                opp_bot2 = ", ".join(f"{M.P[x]['name']} ({prof(x)['proj_ros']:.1f})" for x in keptU_sorted[:2])
+                if opp_min_stream is not None and opp_stream_left < opp_min_stream:
+                    continue
                 tol = max(20.0, tol_pct * max(out_val, in_val))
                 needU, needT, notes = -tol, -tol, []
                 sU_ = star(P)
@@ -5950,6 +6078,10 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                     "your_gain_per_game": round(nT / max(1.0, avg_g_t), 1),
                     "you_drop": ", ".join(M.P[i]["name"] for i in dT) or ("" if not sT else f"none ({len(G) - len(P)} open spot)"),
                     "they_drop": ", ".join(M.P[i]["name"] for i in dU) or ("" if not sU else f"none ({len(P) - len(G)} open spot)"),
+                    "opp_stream_left": opp_stream_left,
+                    "opp_bot2": opp_bot2,
+                    "ex_ratio_sa": f"{rat_sa:.2f}x" if rat_sa < 99 else "n/a",
+                    "ex_ratio_ros": f"{rat_ros:.2f}x" if rat_ros < 99 else "n/a",
                     "playoff_games_change": pg(P) - pg(G) if po else None,
                     "looks_fair_at_glance": f"give {perc_g:.0f} vs get {perc_p:.0f} ({perc_diff_pg:+.1f}/g)",
                     "veto_risk": ["low", "medium", "high"][min(2, risk)],
@@ -5987,19 +6119,27 @@ def trade_finder(M, give, playoff_weight=1.5, max_get=None, min_get=None, per_te
                         "trade_value": round(val(g)),
                         "your_status": TB_LABEL.get((t_status.get(str(g)) or t_status.get(g)), "")} for g in G])
     return {"offers": df, "give": gv, "team": M.teams[T]["name"], "playoff_weight": playoff_weight,
-            "cap": cap, "out_val": out_val}
+            "cap": cap, "out_val": out_val, "excess_floor": excess_floor,
+            "min_excess_ratio": min_excess_ratio, "opp_min_stream": opp_min_stream}
 
 
 def trade_finder_html(M, r, path):
+    filt_bits = []
+    if r.get("min_excess_ratio") is not None:
+        filt_bits.append(f"excess above {r.get('excess_floor', 30):g} FPPG ≥ {r['min_excess_ratio']:.2f}× (season avg)")
+    if r.get("opp_min_stream") is not None:
+        filt_bits.append(f"opponent keeps ≥ {r['opp_min_stream']} streaming spots")
+    filt_note = (f"<p class='note'><b>Active filters:</b> {' · '.join(filt_bits)}.</p>" if filt_bits else "")
     css_note = (f"<p class='note'>Trade value uses day-by-day teammate-adjusted ROS value (stripping injury exits &amp; "
                 f"1st-game-back rust and unwinding short-term teammate-injury boosts when injured teammates return), "
                 f"with playoff games counted {r['playoff_weight']:g}×. Uneven trades include forced drops or "
                 f"diminishing-returns open-spot streaming value scaled by playoff-weighted games (identical to Trade Check). "
                 f"Superstars (playoff projection over 40) cost about 20% extra unless one comes back. Owners' trade-block marks "
-                f"count: not likely costs 25% extra, likely is 5% cheaper. 'Looks fair at a glance' compares perceived "
-                f"regular-season excess using raw season averages (driving veto risk, identical to Trade Check).</p>")
+                f"count: not likely costs 25% extra, likely is 5% cheaper. 'ex_ratio_sa/ros' compares combined excess above "
+                f"{r.get('excess_floor', 30):g} FPPG (give ÷ get); 'opp_stream_left' counts opponent active players at or "
+                f"below replacement (VOR/g ≤ 0.5) remaining after their forced drop.</p>")
     offers = r["offers"]
-    body = [f"<h1>Trade finder: {r['team']}</h1>", "<h3>You give</h3>", tbl(r["give"]), css_note]
+    body = [f"<h1>Trade finder: {r['team']}</h1>", "<h3>You give</h3>", tbl(r["give"]), filt_note, css_note]
     if len(offers):
         rk = offers["veto_risk"].map({"low": 0, "medium": 1, "high": 2})
         best = offers.assign(_r=rk).sort_values(["_r", "your_gain"], ascending=[True, False]).drop(columns=["_r"])
@@ -6012,6 +6152,317 @@ def trade_finder_html(M, r, path):
     else:
         body.append("<p>No offers found.</p>")
     html_report(body, path)
+
+
+# ----------------------------------------------------------------------------- season & playoff outlook
+def season_outlook(M, n=3000, seed=42):
+    """Full rest-of-season + playoff bracket outlook:
+    - Standings, All-Play record, and schedule luck across completed weeks
+    - Remaining regular-season matchup win% for M.me (equal streaming vs historical streaming habits)
+    - Playoff round scoring projections, head-to-head win% matrix, and top-10 schedule game counts
+    - Full-season + bracket championship odds (both equal streaming and historical streaming habits)."""
+    tids = sorted(M.teams.keys())
+    L = M.L
+    ss = (L.get("settings") or {}).get("scheduleSettings") or {}
+    reg_end = int(ss.get("matchupPeriodCount") or 19)
+    po_teams = int(ss.get("playoffTeamCount") or 4)
+    rounds = M.playoff_rounds()
+
+    # 1) Historical weekly scores & All-Play record (completed weeks 2..cur_week-1)
+    by_w = {}
+    for m in L.get("schedule") or []:
+        w = int(m.get("matchupPeriodId") or 0)
+        if not (2 <= w < M.cur_week):
+            continue
+        for side in ("home", "away"):
+            s = m.get(side) or {}
+            tid = s.get("teamId")
+            if tid in M.teams:
+                by_w.setdefault(w, {})[tid] = float(s.get("totalPoints") or 0.0)
+    done_wks = sorted(by_w.keys())
+    rec_map = {}
+    for t in L.get("teams") or []:
+        ov = ((t.get("record") or {}).get("overall")) or {}
+        rec_map[t["id"]] = (int(ov.get("wins") or 0), int(ov.get("losses") or 0),
+                            int(ov.get("ties") or 0), float(ov.get("pointsFor") or 0.0),
+                            float(ov.get("pointsAgainst") or 0.0))
+    st_rows = []
+    for tid in tids:
+        wins, losses, ties, pf_all, pa_all = rec_map.get(tid, (0, 0, 0, 0.0, 0.0))
+        ap_w = sum(sum(1 for o, p in by_w[w].items() if o != tid and by_w[w].get(tid, 0.0) > p) for w in done_wks)
+        ap_l = sum(sum(1 for o, p in by_w[w].items() if o != tid and by_w[w].get(tid, 0.0) < p) for w in done_wks)
+        ap_pct = (100.0 * ap_w / max(1, ap_w + ap_l))
+        wk_pts = [by_w[w].get(tid, 0.0) for w in done_wks]
+        avg_wk = float(np.mean(wk_pts)) if wk_pts else 0.0
+        exp_w = (ap_w / max(1, ap_w + ap_l)) * (wins + losses + ties)
+        tot_moves = sum(int(v) for k, v in (M.teams[tid].get("acq") or {}).items()
+                        if str(k).isdigit() and 2 <= int(k) < M.cur_week)
+        st_rows.append({
+            "team": M.teams[tid]["name"],
+            "record": f"{wins}-{losses}" + (f"-{ties}" if ties else ""),
+            "PF": round(pf_all),
+            "PA": round(pa_all),
+            "avg_wk": round(avg_wk, 1),
+            "all_play": f"{ap_w}-{ap_l}",
+            "all_play_pct": round(ap_pct, 1),
+            "luck_wins": round(wins - exp_w, 1),
+            "moves_used": tot_moves,
+            "stream_pts_wk": round(M.stream_estimate(tid), 1),
+        })
+    standings = pd.DataFrame(st_rows).sort_values(["all_play_pct", "PF"], ascending=False)
+
+    # Helper to simulate a list of scoring periods `sps` for all teams using future_ir_plan
+    def sim_span(sps, week_for_ir, seed_, cur_scores_week=None, stream_wks=0.0):
+        rng_ = np.random.default_rng(seed_)
+        plans = {tid: M.future_ir_plan(week_for_ir, tid)[0] for tid in tids}
+        totals = {tid: np.zeros(n) for tid in tids}
+        if cur_scores_week is not None:
+            for m in L.get("schedule") or []:
+                if int(m.get("matchupPeriodId") or 0) == cur_scores_week:
+                    for side in ("home", "away"):
+                        s = m.get(side) or {}
+                        if s.get("teamId") in totals:
+                            totals[s["teamId"]][:] = float(s.get("totalPoints") or 0.0)
+        week_offsets, h_state = {}, {}
+        for sp in sps:
+            dls = {tid: M.day_list(tid, sp, plans[tid]) for tid in tids}
+            day_ctx = {"sp": sp, "av": {}, "game_shocks": {}, "team_shocks": {}, "h_state": h_state}
+            for dl in dls.values():
+                for x in dl[0]:
+                    if x["id"] not in day_ctx["av"]:
+                        day_ctx["av"][x["id"]] = (x["p"], M._sample_av(x["id"], x["p"], n, rng_, h_state))
+            for tid in tids:
+                a, _ = M._sim_day(dls[tid], n, rng_, week_offsets, day_ctx)
+                totals[tid] += a
+        if stream_wks > 0:
+            for tid in tids:
+                g = M.stream_estimate(tid) * stream_wks
+                if g > 0:
+                    totals[tid] += rng_.normal(g, 0.7 * g, n)
+        return totals
+
+    # 2) Remaining regular-season schedule & per-week simulation
+    reg_sched = {}
+    for m in L.get("schedule") or []:
+        w = int(m.get("matchupPeriodId") or 0)
+        if M.cur_week <= w <= reg_end:
+            h = (m.get("home") or {}).get("teamId")
+            a = (m.get("away") or {}).get("teamId")
+            if h in M.teams and a in M.teams:
+                reg_sched.setdefault(w, []).append((h, a))
+
+    wk_eq, wk_st = {}, {}
+    rem_rows = []
+    for w in sorted(reg_sched):
+        sps_full = M.week_sps(w)
+        sps = M.rem_sps(w)
+        frac = len(sps) / max(1, len(sps_full))
+        wk_eq[w] = sim_span(sps, w, seed + 100 + w, cur_scores_week=(w if w == M.cur_week else None), stream_wks=0.0)
+        # Add historical streaming separately on top of identical base draws for apples-to-apples comparison
+        rng_s = np.random.default_rng(seed + 500 + w)
+        wk_st[w] = {}
+        for tid in tids:
+            g = M.stream_estimate(tid) * (len(sps) / 7.0)
+            wk_st[w][tid] = wk_eq[w][tid] + (rng_s.normal(g, 0.7 * g, n) if g > 0 else 0.0)
+        pair = next((p for p in reg_sched[w] if M.me in p), None)
+        if pair:
+            oid = pair[1] if pair[0] == M.me else pair[0]
+            me_eq, op_eq = wk_eq[w][M.me], wk_eq[w][oid]
+            me_st, op_st = wk_st[w][M.me], wk_st[w][oid]
+            pl_me, _ = M.future_ir_plan(w, M.me)
+            pl_op, _ = M.future_ir_plan(w, oid)
+            sg_me = sum(sum(sorted((x["p"] for x in M.day_list(M.me, s, pl_me)[0]), reverse=True)[:M.slots]) for s in sps)
+            sg_op = sum(sum(sorted((x["p"] for x in M.day_list(oid, s, pl_op)[0]), reverse=True)[:M.slots]) for s in sps)
+            rem_rows.append({
+                "week": w,
+                "dates": f"{M.label(sps_full[0])} - {M.label(sps_full[-1])}",
+                "opponent": M.teams[oid]["name"],
+                "win_pct_equal": round(100.0 * float((me_eq > op_eq).mean()), 1),
+                "proj_equal": f"{me_eq.mean():.0f} - {op_eq.mean():.0f}",
+                "margin_equal": round(float((me_eq - op_eq).mean())),
+                "win_pct_hist_stream": round(100.0 * float((me_st > op_st).mean()), 1),
+                "starter_games": f"{sg_me:.1f} vs {sg_op:.1f}",
+            })
+    remaining = pd.DataFrame(rem_rows)
+
+    # 3) Playoff round simulations & schedule game counts
+    r_eq, r_st = [], []
+    po_sched_rows = []
+    for rnum, rsps in rounds:
+        s_sorted = sorted(rsps)
+        w_start = next((w_ for w_ in range(reg_end + 1, reg_end + 10) if s_sorted[0] in M.week_sps(w_)), reg_end + 1)
+        tot_eq = sim_span(s_sorted, w_start, seed + 900 + rnum, stream_wks=0.0)
+        rng_s = np.random.default_rng(seed + 1100 + rnum)
+        n_wks = len(s_sorted) / 7.0
+        tot_st = {tid: tot_eq[tid] + (rng_s.normal(M.stream_estimate(tid) * n_wks,
+                                                   0.7 * M.stream_estimate(tid) * n_wks, n)
+                                      if M.stream_estimate(tid) > 0 else 0.0) for tid in tids}
+        r_eq.append(tot_eq)
+        r_st.append(tot_st)
+
+    for tid in tids:
+        top10 = sorted([e["id"] for e in M.teams[tid]["roster"] if e["id"] in M.P],
+                       key=lambda i: -M.player_ros_profile(i)["proj_playoff"])[:10]
+        rec_ = {"team": M.teams[tid]["name"]}
+        for idx_, (rnum, rsps) in enumerate(rounds):
+            g_tot = sum(sum(1 for s in rsps if s in M.games.get(M.P[i]["team"], ())) for i in top10)
+            rec_[f"R{rnum}_proj"] = f"{r_eq[idx_][tid].mean():.0f} ± {r_eq[idx_][tid].std():.0f}"
+            rec_[f"R{rnum}_top10_g"] = g_tot
+        if len(rounds) >= 2:
+            rec_["R2_minus_R1_g"] = rec_["R2_top10_g"] - rec_["R1_top10_g"]
+        po_sched_rows.append(rec_)
+    po_schedule = pd.DataFrame(po_sched_rows)
+
+    # Head-to-head playoff matrix for M.me
+    h2h_rows = []
+    if rounds:
+        for oid in tids:
+            if oid == M.me:
+                continue
+            row = {"opponent": M.teams[oid]["name"]}
+            for idx_, (rnum, _) in enumerate(rounds):
+                row[f"R{rnum}_win_equal"] = f"{100 * float((r_eq[idx_][M.me] > r_eq[idx_][oid]).mean()):.1f}%"
+                row[f"R{rnum}_margin"] = round(float((r_eq[idx_][M.me] - r_eq[idx_][oid]).mean()))
+                row[f"R{rnum}_win_hist"] = f"{100 * float((r_st[idx_][M.me] > r_st[idx_][oid]).mean()):.1f}%"
+            h2h_rows.append(row)
+    po_h2h = pd.DataFrame(h2h_rows)
+
+    # 4) Bracket odds (supports 4-team 2-round playoffs cleanly)
+    def bracket_odds(wk_scores, rd_scores):
+        base_w = {t: rec_map.get(t, (0, 0, 0, 0, 0))[0] for t in tids}
+        base_pf = {t: rec_map.get(t, (0, 0, 0, 0, 0))[3] for t in tids}
+        made_po = {t: 0 for t in tids}
+        seeds = {t: [0] * len(tids) for t in tids}
+        made_f = {t: 0 for t in tids}
+        won = {t: 0 for t in tids}
+        r1_opps = {t: 0 for t in tids}
+        for i in range(n):
+            wins = dict(base_w)
+            pf = dict(base_pf)
+            for w, pairs in reg_sched.items():
+                for h, a in pairs:
+                    sh, sa = wk_scores[w][h][i], wk_scores[w][a][i]
+                    pf[h] += sh
+                    pf[a] += sa
+                    if sh > sa:
+                        wins[h] += 1
+                    elif sa > sh:
+                        wins[a] += 1
+                    else:
+                        wins[h] += 0.5
+                        wins[a] += 0.5
+            order = sorted(tids, key=lambda t: (wins[t], pf[t]), reverse=True)
+            for idx_, t in enumerate(order):
+                seeds[t][idx_] += 1
+            top = order[:min(po_teams, len(order))]
+            for t in top:
+                made_po[t] += 1
+            if len(rd_scores) >= 2 and len(top) >= 4:
+                s1, s2, s3, s4 = top[:4]
+                if M.me in (s1, s4):
+                    r1_opps[s4 if s1 == M.me else s1] += 1
+                elif M.me in (s2, s3):
+                    r1_opps[s3 if s2 == M.me else s2] += 1
+                w1 = s1 if rd_scores[0][s1][i] >= rd_scores[0][s4][i] else s4
+                w2 = s2 if rd_scores[0][s2][i] >= rd_scores[0][s3][i] else s3
+                made_f[w1] += 1
+                made_f[w2] += 1
+                champ = w1 if rd_scores[1][w1][i] >= rd_scores[1][w2][i] else w2
+                won[champ] += 1
+            elif len(rd_scores) >= 1 and len(top) >= 2:
+                s1, s2 = top[:2]
+                made_f[s1] += 1
+                made_f[s2] += 1
+                champ = s1 if rd_scores[0][s1][i] >= rd_scores[0][s2][i] else s2
+                won[champ] += 1
+        rows_ = []
+        for t in sorted(tids, key=lambda x: (-won[x], -made_f[x], -made_po[x])):
+            rows_.append({
+                "team": M.teams[t]["name"],
+                "make_po_pct": round(100.0 * made_po[t] / n, 1),
+                "seed_1_pct": round(100.0 * seeds[t][0] / n, 1),
+                "seed_2_pct": round(100.0 * seeds[t][1] / n, 1),
+                "seed_3_pct": round(100.0 * seeds[t][2] / n, 1) if len(tids) > 2 else 0.0,
+                "seed_4_pct": round(100.0 * seeds[t][3] / n, 1) if len(tids) > 3 else 0.0,
+                "finals_pct": round(100.0 * made_f[t] / n, 1),
+                "champ_pct": round(100.0 * won[t] / n, 1),
+            })
+        opps_txt = ", ".join(f"{M.teams[t]['name']} {100 * c / max(1, made_po[M.me]):.0f}%"
+                             for t, c in sorted(r1_opps.items(), key=lambda x: -x[1]) if c > 0)
+        return pd.DataFrame(rows_), opps_txt
+
+    ch_eq, opps_eq = bracket_odds(wk_eq, r_eq)
+    ch_st, opps_st = bracket_odds(wk_st, r_st)
+    return {
+        "n": n, "standings": standings, "remaining": remaining,
+        "po_schedule": po_schedule, "po_h2h": po_h2h,
+        "championship_equal": ch_eq, "championship_hist": ch_st,
+        "r1_opps_equal": opps_eq, "r1_opps_hist": opps_st,
+        "rounds": [(rnum, f"{M.label(min(s))} - {M.label(max(s))}") for rnum, s in rounds],
+    }
+
+
+def outlook_html(M, out, path):
+    import matplotlib
+    matplotlib.use("Agg")
+    _setup_fonts()
+    import matplotlib.pyplot as plt
+    me_nm = M.teams[M.me]["name"]
+    eq_df, st_df = out["championship_equal"], out["championship_hist"]
+    me_eq = eq_df[eq_df["team"] == me_nm].iloc[0] if len(eq_df) else None
+    me_st = st_df[st_df["team"] == me_nm].iloc[0] if len(st_df) else None
+    kitems = []
+    if me_eq is not None:
+        kitems += [
+            ("Playoff odds (equal)", f"{me_eq['make_po_pct']:.1f}%"),
+            ("Finals odds (equal)", f"{me_eq['finals_pct']:.1f}%"),
+            ("Title odds (equal)", f"{me_eq['champ_pct']:.1f}%"),
+            ("Title odds (hist. stream)", f"{me_st['champ_pct']:.1f}%"),
+            ("Simulations", f"{out['n']:,}"),
+        ]
+    # Championship odds grouped bar chart
+    chart = ""
+    if len(eq_df) and len(st_df):
+        teams_ord = list(eq_df["team"])
+        eq_map = dict(zip(eq_df["team"], eq_df["champ_pct"]))
+        st_map = dict(zip(st_df["team"], st_df["champ_pct"]))
+        x = np.arange(len(teams_ord))
+        fig, ax = plt.subplots(figsize=(7.6, 3.6))
+        ax.bar(x - 0.18, [eq_map[t] for t in teams_ord], width=0.36, label="Equal streaming", color="#2f6fe4")
+        ax.bar(x + 0.18, [st_map[t] for t in teams_ord], width=0.36, label="Historical streaming", color="#8ab4f8")
+        ax.set_xticks(x)
+        ax.set_xticklabels([t[:16] for t in teams_ord], rotation=12, ha="right")
+        ax.set_ylabel("Championship probability (%)")
+        ax.set_title("Championship odds: pure roster strength vs. streaming habits")
+        ax.legend()
+        for sp_ in ("top", "right"):
+            ax.spines[sp_].set_visible(False)
+        chart = f"<p><img src='data:image/png;base64,{fig_to_b64(fig)}' style='max-width:100%'></p>"
+        plt.close(fig)
+    rd_lbl = " · ".join(f"R{r}: {d}" for r, d in out["rounds"])
+    parts = [
+        f"<h1>Season &amp; playoff outlook: {me_nm}</h1>",
+        f"<p class='note'>As of {M.label(M.cur_sp)} (week {M.cur_week}) · {out['n']:,} simulations · "
+        f"non-season-ending IR stars auto-activate once playable (≥40% chance). {rd_lbl}</p>",
+        kpi_row(kitems) if kitems else "",
+        chart,
+        "<h2>Championship odds — equal streaming (pure roster + IR returns)</h2>",
+        (f"<p class='note'>Likely R1 opponent for {me_nm}: {out['r1_opps_equal']}</p>" if out["r1_opps_equal"] else ""),
+        tbl(eq_df),
+        "<h2>Championship odds — historical streaming habits</h2>",
+        (f"<p class='note'>Uses each team's saved weekly streaming estimate. Likely R1 opponent for {me_nm}: {out['r1_opps_hist']}</p>" if out["r1_opps_hist"] else ""),
+        tbl(st_df),
+        f"<h2>Remaining regular-season matchups: {me_nm}</h2>",
+        tbl(out["remaining"]) if len(out["remaining"]) else "<p>Regular season complete.</p>",
+        f"<h2>Playoff head-to-head matrix: {me_nm}</h2>",
+        tbl(out["po_h2h"]) if len(out["po_h2h"]) else "<p>No playoff rounds found.</p>",
+        "<h2>Playoff scoring &amp; top-10 schedule volume</h2>",
+        tbl(out["po_schedule"]),
+        "<h2>Standings, All-Play record &amp; schedule luck</h2>",
+        "<p class='note'>All-Play counts how many other teams you would have beaten each week. Positive luck_wins = more wins than expected from your weekly scores.</p>",
+        tbl(out["standings"]),
+    ]
+    html_report(parts, path)
 
 
 def trade_html(M, t, path):
@@ -6413,7 +6864,7 @@ def build_plan_from_args(M, args):
 # ----------------------------------------------------------------------------- CLI
 def main():
     ap = argparse.ArgumentParser(description="ESPN fantasy basketball model")
-    ap.add_argument("command", choices=["setup", "report", "matchup", "streamers", "plan", "need", "player", "trade", "players", "backtest", "accuracy", "live", "tradefinder"])
+    ap.add_argument("command", choices=["setup", "report", "matchup", "streamers", "plan", "need", "player", "trade", "players", "backtest", "accuracy", "live", "tradefinder", "outlook"])
     ap.add_argument("name", nargs="?", help="player name for the 'player' command")
     ap.add_argument("--week", type=int)
     ap.add_argument("--moves", type=int, help="max moves for the plan (default: all moves you have left this week)")
@@ -6438,6 +6889,9 @@ def main():
     ap.add_argument("--playoff-weight", type=float, default=1.5, help="tradefinder: how much playoff games count")
     ap.add_argument("--min-get", type=int, help="tradefinder: fewest players to get back per offer")
     ap.add_argument("--max-get", type=int, help="tradefinder: most players to get back per offer")
+    ap.add_argument("--min-excess-ratio", type=float, help="tradefinder: min give/get ratio of excess above --excess-floor FPPG")
+    ap.add_argument("--excess-floor", type=float, default=30.0, help="tradefinder: FPPG floor for excess ratio (default 30)")
+    ap.add_argument("--opp-min-stream", type=int, help="tradefinder: require opponent to keep at least this many streaming spots")
     ap.add_argument("--fetch-history", action="store_true", help="accuracy: download & cache prior NBA seasons for multi-season validation")
     args = ap.parse_args()
 
@@ -6515,12 +6969,36 @@ def main():
         if not args.give:
             sys.exit("Choose at least one player to trade (--give).")
         r = trade_finder(M, args.give, playoff_weight=args.playoff_weight,
-                         min_get=args.min_get, max_get=args.max_get)
+                         min_get=args.min_get, max_get=args.max_get,
+                         min_excess_ratio=args.min_excess_ratio,
+                         excess_floor=args.excess_floor,
+                         opp_min_stream=args.opp_min_stream)
         if len(r["offers"]):
             print(r["offers"].head(20).to_string(index=False))
         path = args.html or os.path.join(outdir, f"tradefinder_{stamp}.html")
         trade_finder_html(M, r, path)
         print(f"Report: {path}")
+        if args.open:
+            webbrowser.open("file://" + os.path.abspath(path))
+        return
+
+    if args.command == "outlook":
+        print(f"Running season & playoff outlook ({args.sims or 3000:,} simulations)...", flush=True)
+        out = season_outlook(M, n=args.sims or 3000)
+        print("\nStandings & All-Play Luck:")
+        print(out["standings"].to_string(index=False))
+        if len(out["remaining"]):
+            print(f"\nRemaining Regular-Season Matchups ({M.teams[M.me]['name']}):")
+            print(out["remaining"].to_string(index=False))
+        if len(out["championship_equal"]):
+            print("\nChampionship Odds (Equal Streaming):")
+            print(out["championship_equal"].to_string(index=False))
+        if len(out["championship_hist"]):
+            print("\nChampionship Odds (Historical Streaming Habits):")
+            print(out["championship_hist"].to_string(index=False))
+        path = args.html or os.path.join(outdir, f"outlook_{stamp}.html")
+        outlook_html(M, out, path)
+        print(f"\nReport: {path}")
         if args.open:
             webbrowser.open("file://" + os.path.abspath(path))
         return

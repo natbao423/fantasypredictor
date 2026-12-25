@@ -59,7 +59,8 @@ CSS = fm.REPORT_CSS + (
     ".running{display:flex;align-items:center;gap:6px;margin:4px 0}")
 
 NAV_CSS = ".nav{display:flex;gap:16px;align-items:center;font-size:13px;margin-bottom:6px}.nav a{color:#3366cc;text-decoration:none}"
-NAV = ("<div class='nav'><a href='/'>← Home</a><a href='/live'>Live</a><a href='/tradefinder'>Trade finder</a><a href='/settings'>Injury notes &amp; settings</a>"
+NAV = ("<div class='nav'><a href='/'>← Home</a><a href='/live'>Live</a><a href='/outlook'>Outlook</a>"
+       "<a href='/tradefinder'>Trade finder</a><a href='/settings'>Injury notes &amp; settings</a>"
        "<a href='/login'>ESPN login</a></div>")
 
 
@@ -333,6 +334,10 @@ def tradefinder_page(team, msg=""):
                      ("exact:4", "exactly 4 players back"),
                      ("2", "up to two more than you give"),
                  ])
+                 + "</p><p style='margin-top:8px'><label>Min excess >30 FPPG ratio </label>"
+                 + sel("ex_ratio", [("", "any (no filter)"), ("1.0", "≥ 1.00× (fair)"), ("1.15", "≥ 1.15× (veto-safe)"), ("1.25", "≥ 1.25×")])
+                 + " &nbsp; <label>Opponent streaming spots left </label>"
+                 + sel("opp_stream", [("", "any"), ("1", "≥ 1 spot"), ("2", "≥ 2 spots"), ("3", "≥ 3 spots")])
                  + "</p><button type='submit'>Find fair offers</button></form>")
     body = (f"<h1>Trade finder</h1>{msg}<p class='hint'>Tick the players this team would trade. The finder scores every "
             "package each other team could send back, counting replacement level, the drops or open spots an uneven "
@@ -340,6 +345,25 @@ def tradefinder_page(team, msg=""):
             "marks, and how fair it looks to the rest of the league.</p>"
             + pick + form_html)
     return page("Trade finder", body)
+
+
+def outlook_page(team, msg=""):
+    teams = league_teams()
+    my = dict(fm.DEFAULT_CONFIG, **read_cfg())["team_id"]
+    opts = "".join(f"<option value='{i}' {'selected' if i == team else ''}>{E(n)}{' (you)' if i == my else ''}</option>"
+                   for i, n, _ in teams)
+    team_sel = (f"<label>Team</label><select name='team' style='padding:6px 8px;border:1px solid #ccc;border-radius:6px'>{opts}</select>"
+                if teams else f"<input type='hidden' name='team' value='{team}'>")
+    sims_sel = ("<label style='margin-left:12px'>Simulations</label>"
+                "<select name='sims' style='padding:6px 8px;border:1px solid #ccc;border-radius:6px'>"
+                "<option value='3000'>3,000 (fast)</option><option value='6000'>6,000 (smoother)</option></select>")
+    body = (f"<h1>Season &amp; playoff outlook</h1>{msg}"
+            "<p class='hint'>Runs rest-of-season and playoff bracket simulations with non-season-ending IR stars "
+            "auto-activating once playable. Shows All-Play record, schedule luck, remaining matchup win%, playoff "
+            "head-to-head odds, top-10 playoff game counts, and championship odds (equal vs. historical streaming).</p>"
+            + form("/run", f"<input type='hidden' name='action' value='outlook'><p>{team_sel}{sims_sel}</p>",
+                   "Run outlook"))
+    return page("Season & playoff outlook", body)
 
 
 # ----------------------------------------------------------------------------- live page worker
@@ -566,7 +590,11 @@ def home_page(msg=""):
             f"<div class='card'><h2>Player lookup</h2>{player}<h2 style='margin-top:18px'>Trade check</h2>{trade}"
             "<h2 style='margin-top:18px'>Trade finder</h2><p class='hint'>Pick players on any team and see fair offers "
             "from every other team.</p><a href='/tradefinder'><button type='button'>Open trade finder</button></a></div>"
-            f"<div class='card'><h2>Backtest</h2>{backtest}<h2 style='margin-top:18px'>Recent results</h2>{recent}</div>"
+            f"<div class='card'><h2>Backtest</h2>{backtest}"
+            "<h2 style='margin-top:18px'>Season &amp; playoff outlook</h2><p class='hint'>All-Play luck, remaining "
+            "matchup odds, playoff H2H matrix, and championship simulations.</p>"
+            "<a href='/outlook'><button type='button'>Open outlook</button></a>"
+            f"<h2 style='margin-top:18px'>Recent results</h2>{recent}</div>"
             "</div><p style='margin-top:28px'>" + form("/quit", "", "Quit app", "alt")
             + " <span class='hint'>The app also quits by itself a few seconds after you close its last tab.</span></p>")
     return page("Fantasy Model", body, nav=False)
@@ -716,6 +744,14 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 team = my
             return self.send(tradefinder_page(team))
+        if path == "/outlook":
+            q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
+            my = dict(fm.DEFAULT_CONFIG, **read_cfg())["team_id"]
+            try:
+                team = int((q.get("team") or [my])[0])
+            except ValueError:
+                team = my
+            return self.send(outlook_page(team))
         if path in ("/live", "/live/state"):
             q = urllib.parse.parse_qs(urllib.parse.urlparse(self.path).query)
             my = dict(fm.DEFAULT_CONFIG, **read_cfg())["team_id"]
@@ -888,10 +924,21 @@ class Handler(BaseHTTPRequestHandler):
                 args += ["--min-get", str(k_back), "--max-get", str(k_back)]
             elif sz == "2":
                 args += ["--max-get", str(len(give) + 2)]
+            if g("ex_ratio"):
+                args += ["--min-excess-ratio", g("ex_ratio")]
+            if g("opp_stream") and g("opp_stream").isdigit():
+                args += ["--opp-min-stream", g("opp_stream")]
             if team != mine:
                 args += ["--team", str(team)]
             back_lbl = f" → {sz[6:]} back" if (sz.startswith("exact:") and sz[6:].isdigit()) else ""
             title = f"Trade finder: {', '.join(give)}{back_lbl}" + (f" ({team_name(team)})" if team != mine else "")
+        elif act == "outlook":
+            team = int(g("team")) if g("team").isdigit() else mine
+            sims = int(g("sims")) if g("sims").isdigit() else 3000
+            args = ["outlook", "--sims", str(sims)]
+            if team != mine:
+                args += ["--team", str(team)]
+            title = f"Season & playoff outlook ({team_name(team)})"
         elif act == "accuracy":
             args, title = ["accuracy"], "Projection accuracy"
         elif act in ("backtest", "backtest_all"):

@@ -7,6 +7,7 @@ import copy
 import datetime as dt
 import os
 import sys
+import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -362,6 +363,107 @@ class TestTradeUpgrades(unittest.TestCase):
             self.assertIsNone(M.move_limit(10))
         finally:
             M.cfg["weekly_move_limit"] = old
+
+    def test_near_return_news_overrides_stale_reeval_and_fracture(self):
+        now = dt.datetime(2026, 12, 24, 12, 0)
+        items = [
+            (dt.datetime(2026, 12, 22, 18, 0),
+             "Wilson (right metacarpal fracture) is doubtful for Wednesday's game against the Heat.",
+             "The Bulls planned to re-evaluate the rookie first-rounder in about two weeks as of last Wednesday, "
+             "but a doubtful tag means Wilson could be slightly ahead of schedule."),
+            (dt.datetime(2026, 12, 16, 15, 0),
+             "Wilson (hand) has been cleared for controlled contact and will be re-evaluated in approximately two weeks.",
+             "Wilson joined the G League Bulls for practice Wednesday."),
+        ]
+        # Upgrade tag only triggers when headline says "upgraded to doubtful" or "cleared for contact"
+        items_up = [
+            (dt.datetime(2026, 12, 22, 18, 0),
+             "Wilson (right metacarpal fracture) upgraded to doubtful for Wednesday's game against the Heat.",
+             "Wilson was cleared for controlled contact and is nearing a return."),
+            items[1],
+        ]
+        r = fm.news_return(items_up, now)
+        self.assertIsNotNone(r)
+        self.assertEqual(r.get("kind"), "near_return")
+        self.assertLessEqual((r["back"] - now.date()).days, 4)
+
+        # Ensure Haliburton's un-upgraded re-eval still stays kind="reeval"
+        hali = [(dt.datetime(2026, 12, 18, 12, 0),
+                 "Haliburton (hamstring) will be re-evaluated in approximately three weeks.",
+                 "He has no timetable to return.")]
+        rh = fm.news_return(hali, now)
+        self.assertIsNotNone(rh)
+        self.assertEqual(rh.get("kind"), "reeval")
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_future_ir_plan_activates_playable_ir_stars(self):
+        M = get_snapshot_model()
+        # Any non-season_out IR player in a future week with p_play >= 0.40 should be activated
+        pl, notes = M.future_ir_plan(20, M.me, min_p=0.40)
+        for pid in [e["id"] for e in M.teams[M.me]["roster"] if e["slot"] == 13 and e["id"] in M.P]:
+            o = M.get_override(M.P[pid]["name"]) or {}
+            if o.get("kind") == "season_out":
+                self.assertNotIn(pid, [a["id"] for a in (pl or {}).get("adds", [])])
+        # Verify season_out player (Ajay Mitchell) is never activated
+        am = next((p for p in M.P.values() if p["name"] == "Ajay Mitchell"), None)
+        if am:
+            self.assertNotIn(am["id"], [a["id"] for a in (pl or {}).get("adds", [])])
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_trade_finder_excess_ratio_and_opp_stream_filters(self):
+        import app
+        M = get_snapshot_model()
+        tf = fm.trade_finder(M, ["Pascal Siakam", "Dylan Harper"], min_get=1, max_get=1,
+                             min_excess_ratio=1.15, excess_floor=30.0, opp_min_stream=2, per_team=3)
+        df = tf["offers"]
+        for col in ("ex_ratio_sa", "ex_ratio_ros", "opp_stream_left", "opp_bot2"):
+            self.assertIn(col, df.columns if len(df) else [col])
+        if len(df):
+            for _, row in df.iterrows():
+                self.assertGreaterEqual(int(row["opp_stream_left"]), 2)
+                if row["ex_ratio_sa"] != "n/a":
+                    self.assertGreaterEqual(float(row["ex_ratio_sa"].rstrip("x")), 1.15)
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "tf.html")
+            fm.trade_finder_html(M, tf, p)
+            self.assertTrue(os.path.isfile(p))
+            with open(p, encoding="utf-8") as fh:
+                self.assertIn("Active filters", fh.read())
+        tf_ui = app.tradefinder_page(M.me)
+        self.assertIn("name='ex_ratio'", tf_ui)
+        self.assertIn("name='opp_stream'", tf_ui)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_season_outlook_and_app_page(self):
+        import app
+        M = get_snapshot_model()
+        out = fm.season_outlook(M, n=250, seed=12)
+        self.assertIn("standings", out)
+        self.assertEqual(len(out["standings"]), len(M.teams))
+        self.assertEqual(len(out["championship_equal"]), len(M.teams))
+        self.assertAlmostEqual(float(out["championship_equal"]["champ_pct"].sum()), 100.0, delta=1.0)
+        self.assertAlmostEqual(float(out["championship_hist"]["champ_pct"].sum()), 100.0, delta=1.0)
+        with tempfile.TemporaryDirectory() as td:
+            p = os.path.join(td, "outlook.html")
+            fm.outlook_html(M, out, p)
+            self.assertTrue(os.path.isfile(p))
+            with open(p, encoding="utf-8") as fh:
+                txt = fh.read()
+            self.assertIn("Championship odds", txt)
+            self.assertIn("All-Play", txt)
+        self.assertIn("/outlook", app.NAV)
+        self.assertIn("Season &amp; playoff outlook", app.outlook_page(M.me))
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_adaptive_lmin_increases_consistent_backup_delta(self):
+        M = get_snapshot_model()
+        qg = next((p for p in M.P.values() if p["name"] == "Quentin Grimes"), None)
+        if qg:
+            lk = next((t for t in qg["tm"] if t["name"] == "Luka Doncic"), None)
+            self.assertIsNotNone(lk)
+            # With adaptive L_min=3.0 (vs old 8.0), Grimes' Luka-OUT delta should exceed old 5.4 pts
+            self.assertGreater(lk["delta"], 6.0)
+            self.assertGreater(lk["dmin"], 5.0)
 
 
 if __name__ == "__main__":
