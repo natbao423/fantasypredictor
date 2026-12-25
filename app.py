@@ -325,7 +325,14 @@ def tradefinder_page(team, msg=""):
                  + "<p style='margin-top:12px'><label>Playoff games count </label>"
                  + sel("pw", [("1.5", "1.5× (default)"), ("1", "the same as other games"), ("2", "2×")])
                  + " &nbsp; <label>Players back </label>"
-                 + sel("size", [("1", "one fewer to one more than you give"), ("2", "up to two more")])
+                 + sel("size", [
+                     ("1", "one fewer to one more than you give (default)"),
+                     ("exact:1", "exactly 1 player back"),
+                     ("exact:2", "exactly 2 players back"),
+                     ("exact:3", "exactly 3 players back"),
+                     ("exact:4", "exactly 4 players back"),
+                     ("2", "up to two more than you give"),
+                 ])
                  + "</p><button type='submit'>Find fair offers</button></form>")
     body = (f"<h1>Trade finder</h1>{msg}<p class='hint'>Tick the players this team would trade. The finder scores every "
             "package each other team could send back, counting replacement level, the drops or open spots an uneven "
@@ -356,9 +363,19 @@ def start_live(team):
         args += ["--team", str(team)]
     if os.environ.get("FM_OFFLINE"):  # for testing
         args += ["--offline", os.environ["FM_OFFLINE"]]
+    sp = live_state_path(team)
     try:
-        os.remove(live_state_path(team))  # don't show another session's numbers while starting
-    except OSError:
+        if os.path.isfile(sp) and time.time() - os.path.getmtime(sp) < 1200:
+            with open(sp) as fh:
+                prev = json.load(fh)
+            prev["status"] = "updating"
+            prev["message"] = "Refreshing..."
+            with open(sp + ".tmp", "w") as fh:
+                json.dump(prev, fh)
+            os.replace(sp + ".tmp", sp)
+        elif os.path.exists(sp):
+            os.remove(sp)
+    except (OSError, ValueError):
         pass
     log = open(os.path.join(fm.LIVE_DIR, f"live_{team}.log"), "w")
     LIVE["proc"] = subprocess.Popen(args, cwd=HERE, stdout=log, stderr=subprocess.STDOUT, text=True)
@@ -417,8 +434,9 @@ def live_page(team):
             "if(s.hist)document.getElementById('hist').src='data:image/png;base64,'+s.hist;"
             "var b=document.getElementById('bars');if(s.bars){b.src='data:image/png;base64,'+s.bars;b.style.display='';}else{b.style.display='none';}"
             "if(window.fmInitTables)window.fmInitTables();}"
-            "}).catch(function(){document.getElementById('st').textContent='Waiting for the app...';});}"
-            "poll();setInterval(poll,5000);})();</script>")
+            "var nextMs=(s.status==='starting'||s.status==='updating')?1500:5000;"
+            "setTimeout(poll,nextMs);}).catch(function(){document.getElementById('st').textContent='Waiting for the app...';setTimeout(poll,3000);});}"
+            "poll();})();</script>")
     return page("Live", body)
 
 
@@ -864,11 +882,16 @@ class Handler(BaseHTTPRequestHandler):
             if not give:
                 return self.send(tradefinder_page(team, "<div class='msg'>Tick at least one player.</div>"))
             args = ["tradefinder", "--give", *give, "--playoff-weight", g("pw") or "1.5"]
-            if g("size") == "2":
+            sz = g("size")
+            if sz.startswith("exact:") and sz[6:].isdigit():
+                k_back = max(1, min(5, int(sz[6:])))
+                args += ["--min-get", str(k_back), "--max-get", str(k_back)]
+            elif sz == "2":
                 args += ["--max-get", str(len(give) + 2)]
             if team != mine:
                 args += ["--team", str(team)]
-            title = f"Trade finder: {', '.join(give)}" + (f" ({team_name(team)})" if team != mine else "")
+            back_lbl = f" → {sz[6:]} back" if (sz.startswith("exact:") and sz[6:].isdigit()) else ""
+            title = f"Trade finder: {', '.join(give)}{back_lbl}" + (f" ({team_name(team)})" if team != mine else "")
         elif act == "accuracy":
             args, title = ["accuracy"], "Projection accuracy"
         elif act in ("backtest", "backtest_all"):

@@ -316,6 +316,53 @@ class TestTradeUpgrades(unittest.TestCase):
             self.assertEqual(first["your_gain"], round(chk["net"]),
                              f"trade_finder your_gain {first['your_gain']} != trade net {round(chk['net'])}")
 
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_trade_finder_exact_players_back(self):
+        import app
+        M = get_snapshot_model()
+        tf1 = fm.trade_finder(M, ["Pascal Siakam", "Jaylen Brown"], min_get=1, max_get=1, per_team=3)
+        self.assertGreater(len(tf1["offers"]), 0)
+        for s in tf1["offers"]["you_get"]:
+            self.assertEqual(len(s.split(" + ")), 1, f"Expected exactly 1 player back, got {s!r}")
+
+        tf2 = fm.trade_finder(M, ["Pascal Siakam", "Jaylen Brown"], min_get=2, max_get=2, per_team=3)
+        self.assertGreater(len(tf2["offers"]), 0)
+        for s in tf2["offers"]["you_get"]:
+            self.assertEqual(len(s.split(" + ")), 2, f"Expected exactly 2 players back, got {s!r}")
+
+        page_html = app.tradefinder_page(M.me)
+        self.assertIn("value='exact:1'", page_html)
+        self.assertIn("value='exact:2'", page_html)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_player_proj_history_is_causal_and_evolves(self):
+        M = get_snapshot_model()
+        sc = next(p for p in M.P.values() if p["name"] == "Stephon Castle")
+        h = fm.player_proj_history(M, sc)
+        self.assertEqual(len(h), len(sc["played"]))
+        self.assertTrue(all(np.isfinite(x) and 15.0 < x < 65.0 for x in h))
+        # Projection evolves over the season rather than staying flat
+        self.assertGreater(max(h) - min(h), 2.0)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_move_limit_auto_reads_espn_game_days(self):
+        M = get_snapshot_model()
+        old = M.cfg.get("weekly_move_limit")
+        try:
+            M.cfg["weekly_move_limit"] = "auto"
+            self.assertEqual(M.move_limit(2), 7)   # normal 7-day week
+            self.assertEqual(M.move_limit(3), 6)   # Tue 11/3 Election Day off
+            self.assertEqual(M.move_limit(6), 6)   # Thu 11/26 Thanksgiving off
+            self.assertEqual(M.move_limit(8), 5)   # NBA Cup short week
+            self.assertEqual(M.move_limit(10), 6)  # Thu 12/24 Christmas Eve off
+            self.assertEqual(M.move_limit(18), 8)  # 14-day All-Star period
+            M.cfg["weekly_move_limit"] = 5
+            self.assertEqual(M.move_limit(10), 5)
+            M.cfg["weekly_move_limit"] = None
+            self.assertIsNone(M.move_limit(10))
+        finally:
+            M.cfg["weekly_move_limit"] = old
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -67,8 +67,8 @@ DEFAULT_CONFIG = {
     "opp_stream_default": 60.0,    # points per week from pickups, for a team with no history
     "waiver_days": 2,              # dropped players can't be added for this many days (backtest)
     "active_roster_size": 13,      # roster spots not counting IR; a player coming off IR needs one of them
-    "weekly_move_limit": 7,        # adds allowed per matchup week, any number of them on one day (None = no limit,
-                                   # or "game_days" for one per day with games)
+    "weekly_move_limit": "auto",   # "auto" reads ESPN's acquisitionSettings (handles short/holiday weeks),
+                                   # or set an integer, None (no limit), or "game_days"
     "max_planned_moves": 10,       # most moves a plan may suggest in one week
     "decided_high": 0.95,          # at or above this win chance (or at or below decided_low) the week is decided:
     "decided_low": 0.05,           # the plan switches to setting up next week now
@@ -1591,7 +1591,18 @@ class Model:
 
         def one(p):
             try:
-                return p, news_items(self.api.get(f"news_{p['id']}", url, params={"playerId": p["id"], "limit": 20}))
+                if self.offline:
+                    data = self.api.get(f"news_{p['id']}", url, params={"playerId": p["id"], "limit": 20})
+                else:
+                    import requests  # public endpoint: avoid sharing non-thread-safe requests.Session across threads
+                    r_ = requests.get(url, params={"playerId": p["id"], "limit": 20}, timeout=8)
+                    r_.raise_for_status()
+                    data = r_.json()
+                    if self.api.save_dir:
+                        os.makedirs(self.api.save_dir, exist_ok=True)
+                        with open(os.path.join(self.api.save_dir, f"news_{p['id']}.json"), "w") as fh:
+                            json.dump(data, fh)
+                return p, news_items(data)
             except SystemExit:
                 raise
             except Exception:  # noqa: BLE001  (no news file offline, network refused...)
@@ -1800,10 +1811,23 @@ class Model:
         return [s for s in self.week_sps(w) if s >= (from_sp or self.cur_sp)]
 
     def move_limit(self, w):
-        """Adds allowed this week: the 'weekly_move_limit' setting, or None for no limit."""
-        lim = self.cfg.get("weekly_move_limit")
+        """Adds allowed this week: reads ESPN's acquisitionSettings when 'auto' (default),
+        or honors an explicit int, None (no limit), or 'game_days'."""
+        lim = self.cfg.get("weekly_move_limit", "auto")
         if lim in (None, "", "none"):
             return None
+        if lim == "auto":
+            acq = ((getattr(self, "L", None) or {}).get("settings") or {}).get("acquisitionSettings") or {}
+            raw = acq.get("matchupAcquisitionLimit")
+            if raw is not None:
+                raw_f = float(raw)
+                if raw_f < 0:
+                    return None
+                if acq.get("matchupLimitPerScoringPeriod"):
+                    gd = sum(1 for s in self.week_sps(w) if any(s in g for g in self.games.values()))
+                    return int(round(raw_f * gd))
+                return int(round(raw_f))
+            return 7
         if lim == "game_days":  # one per day with games
             return sum(1 for s in self.week_sps(w) if any(s in g for g in self.games.values()))
         return int(lim)
@@ -3011,7 +3035,8 @@ class Model:
         return {"start": root, "best": best, "steps": sorted(best["steps"], key=lambda r: r["from"]),
                 "plan": best["plan"], "moves": moves, "combos_tested": tried}
 
-    def plan_milp(self, w, moves=None, base_plan=None, keep=(), max_cand=40, min_gain=8, n=None, sims=True):
+    def plan_milp(self, w, moves=None, base_plan=None, keep=(), max_cand=40, min_gain=8, n=None, sims=True,
+                  time_limit=20):
         """Integer program: the add/drop plan with the most expected points this week, found exactly.
 
         Variables, for every player who could be on the roster (current roster, planned adds, top free
@@ -3172,7 +3197,7 @@ class Model:
         c[Z] = 1.0
         A = A[:r]
         res = milp(c, constraints=LinearConstraint(A.tocsr(), lo, hi), integrality=integrality,
-                   bounds=Bounds(lb, ub), options={"time_limit": 20, "mip_rel_gap": 0.005, "disp": False})
+                   bounds=Bounds(lb, ub), options={"time_limit": time_limit, "mip_rel_gap": 0.005, "disp": False})
         if res.x is None:
             return {"start": start, "end": start, "steps": [], "plan": base_plan, "moves": moves,
                     "status": f"solver: {res.message}"}
@@ -5628,6 +5653,50 @@ def player_stats_summary(M, p):
     }
 
 
+def player_proj_history(M, p):
+    """Strictly causal pre-game base projection before each played game this season (no lookahead).
+    Uses only games 0..j-1 (plus last-season age-adjusted prior and recovered injury-exit filter) to show
+    how the model's projection evolved game by game."""
+    played = p["played"]
+    n = len(played)
+    if n == 0:
+        return []
+    H = M.cfg["recency_half_life_games"]
+    k = M.cfg["prior_weight_games"]
+    k0 = getattr(M, "shrink_k", 0)
+    ch = getattr(M, "proj_choice", "points")
+    pts_raw = np.array([p["logs"][s]["pts"] for s in played], dtype=float)
+    mins_all = np.array([p["logs"][s]["min"] for s in played], dtype=float)
+    S = np.array([p["logs"][s].get("sh", (0,) * 6) for s in played], dtype=float)
+    has_last = p.get("last_avg") is not None and p.get("last_gp", 0) >= 10
+    lgp = p["last_gp"] if has_last else 0
+    tg = M.games.get(p["team"], ())
+    hist = []
+    for j in range(n):
+        if j == 0:
+            la0 = p.get("last_adj") if has_last else None
+            m0 = float(la0) if la0 is not None else float(M.repl)
+            hist.append(m0)
+            continue
+        pts_j, la_j = adjusted_inputs(M, p, S, pts_raw, j)
+        mins_j = mins_all[:j]
+        pl_j = played[:j]
+        ex = injury_exit_mask(pl_j, mins_j, tg, played[j]) if j >= 4 else np.zeros(j, dtype=bool)
+        keep = ~ex
+        use_clean = bool(ex.any()) and int(keep.sum()) >= 3
+        pf = pts_j[keep] if use_clean else pts_j
+        mf = mins_j[keep] if use_clean else mins_j
+        mean_j, mu_j, kpr_j, _, _ = bayes_projection(
+            pf, H, k, la_j if has_last else None, lgp, k_new=k0, repl=M.repl,
+            mins=mf if len(pf) >= 3 else None,
+        )
+        if ch != "points" and len(pf) >= 3:
+            mp_j = minutes_projection(pf, mf, kpr_j if has_last else k, la_j if has_last else mu_j, ch[0])
+            mean_j = ch[1] * mp_j + (1 - ch[1]) * mean_j
+        hist.append(float(mean_j))
+    return hist
+
+
 def player_html(M, p, path):
     """Comprehensive player profile page: KPIs, stat splits (current + recent + last season + projected),
     projection breakdown, two trend charts, next 14 days schedule, teammate effects, and full game log."""
@@ -5705,12 +5774,14 @@ def player_html(M, p, path):
         pts = [p["logs"][s_]["pts"] for s_ in played]
         ladj = [p.get("adj_pts", {}).get(s_, p["logs"][s_]["pts"]) for s_ in played]
         mins = [p["logs"][s_]["min"] for s_ in played]
+        proj_hist = player_proj_history(M, p)
         fig, ax = plt.subplots(figsize=(auto_width(len(pts)), 3.6))
         x = np.arange(len(pts))
         ax.bar(x, pts, color=["#5B8DEF" if v >= p["mean"] else "#B9C8EE" for v in pts], label="actual FPTS")
-        ax.plot(x, ladj, color="#0F9D58", lw=1.4, marker="o", ms=3, alpha=0.85, label="luck-adj FPTS")
+        ax.plot(x, ladj, color="#0F9D58", lw=1.3, marker="o", ms=3, alpha=0.8, label="luck-adj FPTS")
+        ax.plot(x, proj_hist, color="#1d1d1f", lw=1.9, label=f"pre-game proj (now {p['mean']:.1f})")
         ax.axhspan(max(0, p["mean"] - p["sd"]), p["mean"] + p["sd"], color="#5B8DEF", alpha=0.07)
-        ax.axhline(p["mean"], color="#1d1d1f", lw=1, label=f"projection {p['mean']:.1f}")
+        ax.axhline(p["mean"], color="#1d1d1f", lw=0.9, ls=":", alpha=0.45)
         ax.axhline(rep_lvl, color="#F28B50", lw=1, ls="--", label=f"replacement {rep_lvl:.0f}")
         ax2 = ax.twinx()
         ax2.plot(x, mins, color="#888", lw=1, marker=".", ms=3)
@@ -5718,7 +5789,7 @@ def player_html(M, p, path):
         ax2.set_ylim(0, max(48, max(mins) + 2))
         spaced_ticks(ax, fig, x, [M.label(s_).split()[1] for s_ in played])
         ax.set_ylabel("fantasy points")
-        ax.set_title("Every game this season (bars = actual, green = luck-adjusted, grey = minutes, band = ±1 SD)")
+        ax.set_title("Every game this season (bars = actual, green = luck-adj, black = pre-game proj, grey = min)")
         ax.legend(frameon=False, fontsize=8, loc="upper left", bbox_to_anchor=(1.06, 1))
         for a in (ax, ax2):
             for sp_ in a.spines.values():
@@ -6036,7 +6107,7 @@ def tbl(df, scroll=False):
     return f"<div class='scroll'>{h}</div>" if scroll else h
 
 
-def plan_ahead(M, w, win_now, keep=(), log=print):
+def plan_ahead(M, w, win_now, keep=(), log=print, milp_time_limit=20):
     """When this week is decided (win chance at or above decided_high, or at or below decided_low), plan next
     week now: moves that would start before next week's first game are made right away instead, so you get
     next week's best pickups before anyone else. A drop is moved up only if this week's win chance stays on
@@ -6060,7 +6131,7 @@ def plan_ahead(M, w, win_now, keep=(), log=print):
         bpn, ir_n = M.ir_returns(nw, None, keep=keep)
         bpn = bpn if (bpn["adds"] or bpn["drops"]) else None
         pr = M.plan(nw, None, bpn, keep=keep)
-        pq = M.plan_milp(nw, None, bpn, keep=keep) if ensure_solver() else None
+        pq = M.plan_milp(nw, None, bpn, keep=keep, time_limit=milp_time_limit) if ensure_solver() else None
     finally:
         if saved[0] is None:
             acq.pop(str(nw), None)
@@ -6167,6 +6238,16 @@ def run_live(cfg, args):
     M, full, why, last_full, seen_cfg = None, {}, ["starting up"], 0.0, cfg_mtime()
     decided_now, hi_, lo_ = False, 0.95, 0.05
     state = {"status": "starting", "message": "Loading your league...", "version": 0}
+    try:
+        if os.path.isfile(path) and time.time() - os.path.getmtime(path) < 1200:
+            with open(path) as fh:
+                prev = json.load(fh)
+            if isinstance(prev, dict) and prev.get("top_html"):
+                state = prev
+                state.update({"status": "updating", "message": "Refreshing league...",
+                              "version": int(prev.get("version", 0)) + 1})
+    except (OSError, ValueError):
+        pass
     _write_state(path, state)
 
     def alive():
@@ -6199,7 +6280,7 @@ def run_live(cfg, args):
                     cfg["team_id"] = args.team
             if M is None or why or time.time() - last_full > full_every:
                 reason = ", ".join(dict.fromkeys(why)) or "regular refresh"
-                update(status="updating", message=f"Re-planning ({reason})...")
+                update(status="updating", message=f"Loading league ({reason})...")
                 M = Model(dict(cfg), offline=args.offline).load()
                 w = args.week if (args.week and args.week >= M.cur_week) else M.cur_week
                 if M.opp_of(w) is None:
@@ -6208,8 +6289,37 @@ def run_live(cfg, args):
                     continue
                 bp, ir_notes = M.ir_returns(w, None, keep=args.keep)
                 bp = bp if (bp["adds"] or bp["drops"]) else None
+                notes = []
+                if getattr(M, "fresh_outs", None):
+                    notes.append("<b>From injury news:</b> " + "; ".join(
+                        f"{M.P[i]['name']}: {t_}" for i, t_ in M.fresh_outs.items()))
+                if ir_notes:
+                    notes.append("<b>Coming off IR:</b> " + " ".join(n_["text"] for n_ in ir_notes))
+                if M.pending.get(M.me):
+                    pd_ = M.pending[M.me]
+                    nm = lambda ids: ", ".join(M.P[i]["name"] if i in M.P else str(i) for i in ids) or "none"
+                    notes.append(f"<b>Moves that start tomorrow:</b> added {nm(pd_['adds'])}; dropped {nm(pd_['drops'])}.")
+                inj = injury_table(M)
+                # Phase 1: push live scores, win%, chart, days, players & injuries right away before slow planners run
+                old_sims = M.cfg["simulations"]
+                M.cfg["simulations"] = live_sims
+                summ, days, pl, sims, hist, bars = matchup_outputs(M, w, bp, os.path.join(LIVE_DIR, "tmp"), "")
+                M.cfg["simulations"] = old_sims
+                in_game = any(v.get("state") == "in" for v in (M.live or {}).values())
+                wait = quick_game if in_game else quick_idle
+                update(status="updating", message="Building move plan...",
+                       team=M.teams[M.me]["name"], week=w, opponent=summ["opponent"],
+                       win_pct=summ["win_pct"], in_game=in_game, next_in=int(wait),
+                       top_html=kpis(summ), hist=hist, bars="",
+                       days_html=days_block(summ, days, bars), players_html=tbl(pl),
+                       notes_html="".join(f"<p class='note'>{x}</p>" for x in notes),
+                       injuries_html=tbl(inj, scroll=True) if len(inj) else "<p>No injuries tracked.</p>")
+                # Phase 2: build plans (cap MILP to 6s in live so startup stays responsive)
+                hi_, lo_ = float(M.cfg.get("decided_high", 0.95)), float(M.cfg.get("decided_low", 0.05))
+                decided_now = (w == M.cur_week) and not (lo_ < (summ["win_pct"] / 100.0) < hi_)
                 pr = M.plan(w, args.moves, bp, keep=args.keep)
-                pq = M.plan_milp(w, args.moves, bp, keep=args.keep) if ensure_solver() else None
+                pq = (M.plan_milp(w, args.moves, bp, keep=args.keep, time_limit=6)
+                      if ensure_solver() else None)
                 res = M.rank_moves(w, bp, keep=args.keep, include_bad=False)
                 first = max(M.cur_sp, M.week_sps(w)[0])
                 ir_today = [n_["text"].replace(f"before {M.label(first + 1)} games", "tonight, after today's games")
@@ -6231,28 +6341,26 @@ def run_live(cfg, args):
                       f"margin {pr['end']['margin'].mean():+.0f}<ol>"
                     + ("".join(f"<li>{M.move_text(x)} (+{x['gain']:.0f})</li>" for x in pr["steps"]) or "<li>No move clears the bar.</li>")
                     + "</ol></div></div>")
-                pa = plan_ahead(M, w, pr["start"]["win"], keep=args.keep)
-                hi_, lo_ = float(M.cfg.get("decided_high", 0.95)), float(M.cfg.get("decided_low", 0.05))
+                if decided_now:
+                    update(status="updating", message=f"Week {w} is decided; planning week {w + 1}...")
+                pa = plan_ahead(M, w, pr["start"]["win"], keep=args.keep, milp_time_limit=6)
                 decided_now = not (lo_ < pr["start"]["win"] < hi_)
                 if pa:
                     plan_html = plan_ahead_html(M, w, pa) + plan_html.replace("<b>Do today</b>", "<b>This week's plan, for reference</b>")
-                notes = []
-                if getattr(M, "fresh_outs", None):
-                    notes.append("<b>From injury news:</b> " + "; ".join(
-                        f"{M.P[i]['name']}: {t_}" for i, t_ in M.fresh_outs.items()))
-                if ir_notes:
-                    notes.append("<b>Coming off IR:</b> " + " ".join(n_["text"] for n_ in ir_notes))
-                if M.pending.get(M.me):
-                    pd_ = M.pending[M.me]
-                    nm = lambda ids: ", ".join(M.P[i]["name"] if i in M.P else str(i) for i in ids) or "none"
-                    notes.append(f"<b>Moves that start tomorrow:</b> added {nm(pd_['adds'])}; dropped {nm(pd_['drops'])}.")
-                inj = injury_table(M)
                 mv = moves_df(M, res).head(15) if res.get("ranked") else None
                 full = {"plan_html": plan_html, "notes_html": "".join(f"<p class='note'>{x}</p>" for x in notes),
                         "moves_html": tbl(mv) if mv is not None and len(mv) else "<p>No single move clears the bar.</p>",
                         "injuries_html": tbl(inj, scroll=True) if len(inj) else "<p>No injuries tracked.</p>",
                         "full_at": dt.datetime.now().strftime("%-I:%M %p"), "full_reason": reason}
                 last_full, why = time.time(), []
+                update(status="ok", message="", **full)
+                # already rendered fresh matchup_outputs in Phase 1; skip redundant second matchup_outputs this cycle
+                end = t0 + wait
+                while time.time() < end and alive():
+                    if cfg_mtime() != seen_cfg or os.path.exists(trigger):
+                        break
+                    time.sleep(2)
+                continue
             else:
                 why = M.refresh_live()
                 if why:
@@ -6328,6 +6436,7 @@ def main():
     ap.add_argument("--team", type=int, help="plan for another team in the league (team number); default: yours")
     ap.add_argument("--parent", type=int, help="live: stop when this process (the app) exits")
     ap.add_argument("--playoff-weight", type=float, default=1.5, help="tradefinder: how much playoff games count")
+    ap.add_argument("--min-get", type=int, help="tradefinder: fewest players to get back per offer")
     ap.add_argument("--max-get", type=int, help="tradefinder: most players to get back per offer")
     ap.add_argument("--fetch-history", action="store_true", help="accuracy: download & cache prior NBA seasons for multi-season validation")
     args = ap.parse_args()
@@ -6405,7 +6514,8 @@ def main():
     if args.command == "tradefinder":
         if not args.give:
             sys.exit("Choose at least one player to trade (--give).")
-        r = trade_finder(M, args.give, playoff_weight=args.playoff_weight, max_get=args.max_get)
+        r = trade_finder(M, args.give, playoff_weight=args.playoff_weight,
+                         min_get=args.min_get, max_get=args.max_get)
         if len(r["offers"]):
             print(r["offers"].head(20).to_string(index=False))
         path = args.html or os.path.join(outdir, f"tradefinder_{stamp}.html")
