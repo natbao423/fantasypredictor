@@ -395,6 +395,56 @@ class TestTradeUpgrades(unittest.TestCase):
         self.assertIsNotNone(rh)
         self.assertEqual(rh.get("kind"), "reeval")
 
+    def test_stale_questionable_blocked_by_newer_out_news(self):
+        now = dt.datetime(2026, 12, 25, 23, 30)
+        duren = [
+            (dt.datetime(2026, 12, 25, 22, 58),
+             "Duren (hamstring) has been ruled out for Saturday's game against the Bulls",
+             "Duren will miss a fifth consecutive contest as he continues to manage a right hamstring injury."),
+            (dt.datetime(2026, 12, 23, 18, 36),
+             "Duren (right hamstring injury management) is out for Wednesday's game against the Hawks.",
+             "With Duren missing a third consecutive contest, it's unclear if he suffered a setback."),
+            (dt.datetime(2026, 12, 21, 23, 9),
+             "Duren (hamstring) has been ruled out for Tuesday's game against the Thunder.",
+             "Duren will miss the front end of this back-to-back set due to right hamstring injury management."),
+            (dt.datetime(2026, 12, 20, 18, 34),
+             "Duren (hamstring) has been ruled out for Sunday's game against the Celtics.",
+             "Duren will miss a second straight game due to right hamstring tightness."),
+            (dt.datetime(2026, 12, 19, 22, 30),
+             "Duren (hamstring) is questionable for Sunday's game in Boston.",
+             "Duren experienced some tightness in his right hamstring just before tipoff Friday."),
+        ]
+        self.assertIsNone(fm.news_return(duren, now))
+
+        # A newer re-evaluation timeline should also override an older contact_combo
+        setback = [
+            (dt.datetime(2026, 12, 25, 12, 0),
+             "Player (hand) will be re-evaluated in two weeks after suffering a setback.",
+             "He experienced renewed soreness and will sit out."),
+            (dt.datetime(2026, 12, 22, 18, 0),
+             "Player (hand) is doubtful for Wednesday's game.",
+             "Could be close to returning."),
+            (dt.datetime(2026, 12, 16, 15, 0),
+             "Player (hand) has been cleared for controlled contact.",
+             "Joined practice Wednesday."),
+        ]
+        rs = fm.news_return(setback, now)
+        self.assertIsNotNone(rs)
+        self.assertEqual(rs.get("kind"), "reeval")
+
+        # Caleb Wilson contact_combo (newer doubtful + older contact clearance + older re-eval) still works
+        wilson = [
+            (dt.datetime(2026, 12, 22, 18, 0),
+             "Wilson (right metacarpal fracture) is doubtful for Wednesday's game against the Heat.",
+             "A doubtful tag means Wilson could be slightly ahead of schedule."),
+            (dt.datetime(2026, 12, 16, 15, 0),
+             "Wilson (hand) has been cleared for controlled contact and will be re-evaluated in approximately two weeks.",
+             "Wilson joined the G League Bulls for practice Wednesday."),
+        ]
+        rw = fm.news_return(wilson, now)
+        self.assertIsNotNone(rw)
+        self.assertEqual(rw.get("kind"), "near_return")
+
     @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
     def test_future_ir_plan_activates_playable_ir_stars(self):
         M = get_snapshot_model()
@@ -464,6 +514,44 @@ class TestTradeUpgrades(unittest.TestCase):
             # With adaptive L_min=3.0 (vs old 8.0), Grimes' Luka-OUT delta should exceed old 5.4 pts
             self.assertGreater(lk["delta"], 6.0)
             self.assertGreater(lk["dmin"], 5.0)
+
+    @unittest.skipUnless(HAS_SNAPSHOT, "Offline live_dec19 snapshot unavailable")
+    def test_live_in_progress_game_excluded_from_projections(self):
+        M = get_snapshot_model()
+        ve = next(p for p in M.P.values() if p["name"] == "VJ Edgecombe")
+        orig_mean, orig_sa, orig_n = ve["mean"], ve["season_avg"], ve["n"]
+        orig_live = dict(M.live or {})
+        orig_log = ve["logs"].get(M.cur_sp)
+        try:
+            ve["logs"][M.cur_sp] = {"min": 8.0, "pts": -2.0, "sh": (0.0,) * 6}
+            M.live = dict(orig_live)
+            M.live[ve["team"]] = {"state": "in", "frac_left": 0.8, "detail": "4:00 - 1st"}
+            M._build(ve)
+            self.assertEqual(ve["n"], orig_n)
+            self.assertAlmostEqual(ve["mean"], orig_mean, places=4)
+            self.assertAlmostEqual(ve["season_avg"], orig_sa, places=4)
+            self.assertNotIn(M.cur_sp, ve["played"])
+            # Live log stays intact for live_remaining() scoring (when starting)
+            self.assertEqual(ve["logs"][M.cur_sp]["min"], 8.0)
+            entry = next(e for e in M.teams[M.me]["roster_today"] if e["id"] == ve["id"])
+            old_slot = entry["slot"]
+            had_game = M.cur_sp in M.games[ve["team"]]
+            try:
+                entry["slot"] = 0
+                M.games[ve["team"]].add(M.cur_sp)
+                rem = M.live_remaining(M.me)
+                self.assertTrue(any(x["id"] == ve["id"] for x in rem))
+            finally:
+                entry["slot"] = old_slot
+                if not had_game:
+                    M.games[ve["team"]].discard(M.cur_sp)
+        finally:
+            if orig_log is None:
+                ve["logs"].pop(M.cur_sp, None)
+            else:
+                ve["logs"][M.cur_sp] = orig_log
+            M.live = orig_live
+            M._build(ve)
 
 
 if __name__ == "__main__":

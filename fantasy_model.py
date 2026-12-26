@@ -410,22 +410,24 @@ def news_return(items, now, lookback_days=10):
     seen_out = False
     near_ret = None
     recent_items = [x for x in items if x[0] <= now and (now - x[0]).days <= 21]
-    has_recent_doubtful = any((now - w_).days <= 4 and re.search(r"\bdoubtful\b", h_) for w_, h_, _ in recent_items)
+    doubtful_when = max((w_ for w_, h_, _ in recent_items
+                         if (now - w_).days <= 4 and re.search(r"\bdoubtful\b", h_)), default=None)
     has_contact_clear = any((now - w_).days <= 12 and re.search(r"cleared for (?:controlled )?contact|full[- ]contact", h_ + " " + s_[:260])
                             for w_, h_, s_ in recent_items)
-    if has_recent_doubtful and has_contact_clear:
+    if doubtful_when is not None and has_contact_clear:
         near_ret = {
             "back": today + dt.timedelta(days=2),
             "p": 0.50, "k_post": 2.0,
             "how": "cleared for contact & listed doubtful (from news)",
-            "when": recent_items[0][0], "headline": recent_items[0][1], "kind": "near_return",
+            "when": doubtful_when, "headline": recent_items[0][1], "kind": "near_return",
             "contact_combo": True,
         }
     for when, head, story in recent_items:
         age_days = (now - when).days
         # Track recent near-return signals (contact clearance, upgraded to doubtful/questionable) BEFORE
         # long_out so a headline like "(fracture) upgraded to doubtful" isn't stuck as indefinite long_out.
-        if age_days <= 7 and near_ret is None and not _H_SEASON.search(head) and not _H_SEASON.search(story[:300]):
+        # Guard with `not seen_out` so an older questionable/doubtful note never overrides newer OUT news.
+        if not seen_out and age_days <= 7 and near_ret is None and not _H_SEASON.search(head) and not _H_SEASON.search(story[:300]):
             txt_nr = head + " " + story[:260]
             m_up = _H_UPGRADE_TAG.search(head)
             m_nr = _H_NEAR_RETURN.search(txt_nr) if not _STAT_SENT.search(head) else None
@@ -449,7 +451,8 @@ def news_return(items, now, lookback_days=10):
                         "headline": head, "kind": "season_out"}
             # Allow a clearly NEWER 'upgraded to doubtful / cleared for contact' headline to supersede an older
             # long-injury/fracture note (e.g. Caleb Wilson 11/11 fracture -> 12/22 doubtful).
-            if near_ret is not None and (near_ret.get("contact_combo") or (near_ret["when"] - when).days >= 3):
+            if near_ret is not None and ((near_ret.get("contact_combo") and near_ret["when"] >= when)
+                                         or (near_ret["when"] - when).days >= 3):
                 return near_ret
             return {"back": None, "p": None,
                     "how": "long-term / indefinite injury (from news)", "when": when,
@@ -463,7 +466,8 @@ def news_return(items, now, lookback_days=10):
                 if est_back > today:
                     # If a clearly NEWER headline upgraded him to doubtful/questionable/contact clearance
                     # (e.g. "ahead of schedule"), prefer that over the older re-eval estimate.
-                    if near_ret is not None and (near_ret.get("contact_combo") or (near_ret["when"] - when).days >= 3):
+                    if near_ret is not None and ((near_ret.get("contact_combo") and near_ret["when"] >= when)
+                                                 or (near_ret["when"] - when).days >= 3):
                         return near_ret
                     is_reeval = pd_["is_reeval"]
                     rd = (when + dt.timedelta(days=pd_["base_days"])).date() if is_reeval else None
@@ -1899,12 +1903,21 @@ class Model:
         return int(lim)
 
     # ---------------- player model
+    def _is_live_sp(self, p, sp):
+        return sp == self.cur_sp and (getattr(self, "live", None) or {}).get(p["team"], {}).get("state") == "in"
+
     def _build(self, p):
         cfg = self.cfg
-        played = sorted(s for s, l in p["logs"].items() if l["min"] > 0)
+        live_now = self._is_live_sp(p, self.cur_sp)
+        played = sorted(s for s, l in p["logs"].items() if l["min"] > 0 and not self._is_live_sp(p, s))
         n, H = len(played), cfg["recency_half_life_games"]
         w = np.array([0.5 ** ((n - 1 - i) / H) for i in range(n)]) if n else np.array([])
         pts_raw = np.array([p["logs"][s]["pts"] for s in played], dtype=float) if n else np.array([])
+        if live_now:
+            p.setdefault("espn_season_avg", p["season_avg"])
+            p["season_avg"] = float(pts_raw.mean()) if n else p["espn_season_avg"]
+        elif "espn_season_avg" in p:
+            p["season_avg"] = p["espn_season_avg"]
         S = np.array([p["logs"][s].get("sh", (0,) * 6) for s in played], dtype=float) if n else np.zeros((0, 6))
         pts, la_adj = adjusted_inputs(self, p, S, pts_raw)
         p["shot_adj"] = float((w * (pts - pts_raw)).sum() / w.sum()) if n else 0.0  # recency-weighted, per game
